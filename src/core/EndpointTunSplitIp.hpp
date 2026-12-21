@@ -13,12 +13,11 @@
 #include "Endpoint.hpp"
 #include "ErrorCode.hpp"
 #include "Pipe.hpp"
-#include "RemoteCall.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 
 namespace gh {
 
-class EndpointTunSplitIp : public ServiceBase {
+class EndpointTunSplitIp : public RpcServiceBase {
 public:
   class Channel;
 
@@ -52,7 +51,6 @@ private:
   boost::asio::posix::stream_descriptor _TunFileDescriptor;
   const std::string _TunName;
   std::map<boost::asio::ip::address_v6, std::shared_ptr<Channel>> _Channels;
-  Omni::Fiber::RemoteCall _ChannelRpc;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
 };
 

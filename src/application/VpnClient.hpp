@@ -24,9 +24,8 @@
 #include "InterfaceCommonTypes.hpp"
 #include "Packet.hpp"
 #include "Pipeline.hpp"
-#include "RemoteCall.hpp"
 #include "RoutingMode.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 #include "StateMachine.hpp"
 #include "SplitRule.hpp"
 
@@ -34,7 +33,7 @@ namespace gh {
 
 class VpnClientSession;
 
-class VpnClient : public ServiceBase, public UdpDynMux::ChannelNotification, public SplitRule::Callback {
+class VpnClient : public RpcServiceBase, public UdpDynMux::ChannelNotification, public SplitRule::Callback {
 public:
   class TunSideEndpoint;
   class ChannelSideEndpoint;
@@ -119,7 +118,6 @@ public:
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
-  auto DoWork() -> Omni::Fiber::Coroutine<void> override;
   auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
@@ -140,7 +138,6 @@ private:
     std::weak_ptr<gh::SplitRule> VpnSplitRule;
     std::shared_ptr<TunSideEndpoint> TunSide;
     std::shared_ptr<Pipeline> TunPipeline;
-    Omni::Fiber::RemoteCall ChannelCall;
     std::map<std::weak_ptr<DnsPacketEndpoint>, DnsPipelineEntry, std::owner_less<std::weak_ptr<DnsPacketEndpoint>>>
         DnsPipelines;
   };

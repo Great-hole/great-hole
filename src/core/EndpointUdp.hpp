@@ -10,13 +10,12 @@
 #include "Endpoint.hpp"
 #include "ErrorCode.hpp"
 #include "Pipe.hpp"
-#include "RemoteCall.hpp"
 #include "Resolver.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 
 namespace gh {
 
-class Udp : public ServiceBase, public ResolveFor {
+class Udp : public RpcServiceBase, public ResolveFor {
 public:
   class UdpChannel;
 
@@ -52,7 +51,6 @@ private:
   boost::asio::ip::udp::socket _Socket;
   boost::asio::ip::udp::endpoint _Local;
   std::map<boost::asio::ip::udp::endpoint, std::shared_ptr<UdpChannel>> _Channels;
-  Omni::Fiber::RemoteCall _ChannelRpc;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
 };
 

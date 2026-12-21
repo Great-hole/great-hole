@@ -21,7 +21,7 @@ DnsRouter::DnsRouter(DnsRouter::Configuration config, Interface::DnsForwarderCal
   UpdateRoutes(std::move(config));
 }
 
-DnsRouter::~DnsRouter() { _Rpc.DiscardAndClose(); }
+DnsRouter::~DnsRouter() = default;
 
 void DnsRouter::UpdateRoutes(DnsRouter::Configuration config) {
   std::optional<std::weak_ptr<DnsUpstream>> newDefaultRoute = std::move(config.DefaultRoute);
@@ -98,14 +98,7 @@ auto DnsRouter::DoWork() -> Omni::Fiber::Coroutine<void> {
   while (!stopped) {
     auto [stopResult, rpcResult, childResult] = co_await Omni::Fiber::Select(
         Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_Rpc.GetServiceAwaitor(),
-                                [](auto req) -> Omni::Fiber::Coroutine<bool> {
-                                  if (!req.has_value()) {
-                                    co_return false;
-                                  }
-                                  co_await req.value()();
-                                  co_return true;
-                                }),
+        Omni::Fiber::SelectPair(GetRpcAwaitor(), Omni::Fiber::RemoteCall::HandleRequest),
         Omni::Fiber::SelectPair(currentFiber.ChildAwaitor(), [] -> void {}));
 
     if (stopResult.has_value() || (rpcResult.has_value() && !rpcResult.value())) {
@@ -128,8 +121,6 @@ auto DnsRouter::DoWork() -> Omni::Fiber::Coroutine<void> {
 }
 
 auto DnsRouter::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  _Rpc.DiscardAndClose();
-
   for (auto& ctx : _RequestFibers) {
     if (ctx.CancelToken) {
       ctx.CancelToken->Trigger();
@@ -146,7 +137,7 @@ auto DnsRouter::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
 }
 
 auto DnsRouter::HandleRequest(std::vector<uint8_t> data, ResponseCallback responder) -> Omni::Fiber::Coroutine<void> {
-  auto result = co_await _Rpc.Call([this, data = std::move(data),
+  auto result = co_await RunInService([this, data = std::move(data),
                                     responder = std::move(responder)]() mutable -> Omni::Fiber::Coroutine<void> {
     auto& currentFiber = co_await Omni::Fiber::GetCurrentOmniFiber();
     auto cancelToken = std::make_shared<Cancel>();

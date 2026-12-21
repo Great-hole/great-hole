@@ -56,7 +56,6 @@ auto Udp::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
       boost::system::error_code ignoreEc;
       _Socket.close(ignoreEc);
     }
-    _ChannelRpc.DiscardAndClose();
     co_return err;
   }
   co_return ErrorCode{};
@@ -71,22 +70,10 @@ auto Udp::DoWork() -> Omni::Fiber::Coroutine<void> {
                                 co_return;
                               });
 
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_ChannelRpc.GetServiceAwaitor(), Omni::Fiber::RemoteCall::HandleRequest));
-    if (stopResult) {
-      stopped = true;
-    }
-    if (rpcResult.has_value() && !rpcResult.value()) {
-      stopped = true;
-    }
-  }
+  co_await RpcServiceBase::DoWork();
 }
 
 auto Udp::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  _ChannelRpc.DiscardAndClose();
   for (auto& [peer, channel] : std::exchange(_Channels, {})) {
     co_await channel->Stop();
   }
@@ -100,7 +87,7 @@ auto Udp::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
 
 auto Udp::CreateChannel(std::shared_ptr<ResolverEndpoint> resolver)
     -> Omni::Fiber::Coroutine<std::shared_ptr<Udp::UdpChannel>> {
-  auto result = co_await _ChannelRpc.Call(
+  auto result = co_await RunInService(
       [&udp = *this, resolver](this auto self) -> Omni::Fiber::Coroutine<std::shared_ptr<Udp::UdpChannel>> {
         auto peer = co_await resolver->Resolve(udp._Service.value()._Stop);
         if (!peer.has_value()) {
@@ -126,7 +113,7 @@ auto Udp::CreateChannel(boost::asio::ip::udp::endpoint const& peer)
 }
 
 auto Udp::RemoveChannel(const boost::asio::ip::udp::endpoint& peer) -> Omni::Fiber::Coroutine<void> {
-  auto result = co_await _ChannelRpc.Call([this, peer]() -> Omni::Fiber::Coroutine<void> {
+  auto result = co_await RunInService([this, peer]() -> Omni::Fiber::Coroutine<void> {
     auto it = _Channels.find(peer);
     assert(it != _Channels.end());
 

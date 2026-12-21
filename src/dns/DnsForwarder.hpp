@@ -14,13 +14,12 @@
 #include "DnsUpstream.hpp"
 #include "ErrorCode.hpp"
 #include "InterfaceCommonTypes.hpp"
-#include "RemoteCall.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 #include "SplitRule.hpp"
 
 namespace gh::dns {
 
-class DnsForwarder : public ServiceBase, public SplitRule::Callback {
+class DnsForwarder : public RpcServiceBase, public SplitRule::Callback {
 public:
   explicit DnsForwarder(boost::asio::any_io_executor executor, Interface::DnsForwarderConfiguration config,
                         Interface::DnsForwarderCallbacks& callbacks, std::weak_ptr<SplitRule> vpnSplitRule);
@@ -41,7 +40,6 @@ public:
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
-  auto DoWork() -> Omni::Fiber::Coroutine<void> override;
   auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
@@ -52,7 +50,6 @@ private:
   std::vector<std::shared_ptr<DnsListenerBase>> _Listeners;
   std::weak_ptr<DnsPacketEndpoint> _EndpointListener;
   std::vector<std::shared_ptr<DnsUpstream>> _Upstreams;
-  Omni::Fiber::RemoteCall _Rpc;
 };
 
 } // namespace gh::dns

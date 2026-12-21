@@ -131,7 +131,6 @@ DnsForwarder::DnsForwarder(boost::asio::any_io_executor executor, Interface::Dns
 }
 
 DnsForwarder::~DnsForwarder() {
-  _Rpc.DiscardAndClose();
   if (auto splitRule = _VpnSplitRule.lock()) {
     splitRule->RemoveCallback(*this);
   }
@@ -206,7 +205,7 @@ auto DnsForwarder::UpdateConfiguration(const Interface::DnsForwarderConfiguratio
   // Run inside DnsForwarder's own ServiceBase fiber so newly spawned DnsUpstream fibers
   // remain children of DnsForwarder (required by OmniFiber structured concurrency).
   ErrorCode updateErr;
-  auto rpcResult = co_await _Rpc.Call([this, &config, &updateErr]() -> Omni::Fiber::Coroutine<void> {
+  auto rpcResult = co_await RunInService([this, &config, &updateErr]() -> Omni::Fiber::Coroutine<void> {
     std::unordered_map<std::string, std::shared_ptr<DnsUpstream>> existingByName;
     existingByName.reserve(_Upstreams.size());
     for (const auto& upstream : _Upstreams) {
@@ -317,28 +316,7 @@ auto DnsForwarder::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
-auto DnsForwarder::DoWork() -> Omni::Fiber::Coroutine<void> {
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_Rpc.GetServiceAwaitor(), [](auto req) -> Omni::Fiber::Coroutine<bool> {
-          if (!req.has_value()) {
-            co_return false;
-          }
-          co_await req.value()();
-          co_return true;
-        }));
-
-    if (stopResult.has_value() || (rpcResult.has_value() && !rpcResult.value())) {
-      stopped = true;
-    }
-  }
-}
-
 auto DnsForwarder::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  _Rpc.DiscardAndClose();
-
   if (auto splitRule = _VpnSplitRule.lock()) {
     splitRule->RemoveCallback(*this);
   }

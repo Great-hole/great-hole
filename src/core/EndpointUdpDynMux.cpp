@@ -428,7 +428,6 @@ auto UdpDynMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
       boost::system::error_code ignoreEc;
       _Socket.close(ignoreEc);
     }
-    _ChannelRpc.DiscardAndClose();
     co_return err;
   }
   co_return ErrorCode{};
@@ -441,22 +440,10 @@ auto UdpDynMux::DoWork() -> Omni::Fiber::Coroutine<void> {
     co_return;
   });
 
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_ChannelRpc.GetServiceAwaitor(), Omni::Fiber::RemoteCall::HandleRequest));
-    if (stopResult) {
-      stopped = true;
-    }
-    if (rpcResult.has_value() && !rpcResult.value()) {
-      stopped = true;
-    }
-  }
+  co_await RpcServiceBase::DoWork();
 }
 
 auto UdpDynMux::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  _ChannelRpc.DiscardAndClose();
   for (auto& [psk, channel] : std::exchange(_Channels, {})) {
     co_await channel->Stop();
   }
@@ -477,7 +464,7 @@ auto UdpDynMux::CreateChannel(const UdpDynMux::PskType& psk, ChannelNotification
 auto UdpDynMux::CreateChannel(const UdpDynMux::PskType& psk, ChannelNotificationTarget& target,
                               std::shared_ptr<ResolverEndpoint> resolver)
     -> Omni::Fiber::Coroutine<std::shared_ptr<UdpDynMux::Channel>> {
-  auto reply = co_await _ChannelRpc.Call(
+  auto reply = co_await RunInService(
       [&udp = *this, psk, resolver, &target] -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
         auto now = std::chrono::steady_clock::now();
         auto channel = std::make_shared<Channel>(udp, psk, udp.AllocateUniqueRxId(), target, resolver);
@@ -504,7 +491,7 @@ auto UdpDynMux::CreateChannel(const UdpDynMux::PskType& psk, ChannelNotification
 }
 
 auto UdpDynMux::RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void> {
-  auto result = co_await _ChannelRpc.Call([this, channel = std::move(channel)]() -> Omni::Fiber::Coroutine<void> {
+  auto result = co_await RunInService([this, channel = std::move(channel)]() -> Omni::Fiber::Coroutine<void> {
     auto iterator = _Channels.find(channel->GetPsk());
     if (iterator != _Channels.end() && iterator->second == channel) {
       _RxIdToChannel.erase(channel->_LocalRxId);

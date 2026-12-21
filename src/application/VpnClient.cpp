@@ -355,7 +355,7 @@ auto VpnClient::GetOrCreateDnsChannelSide(const std::shared_ptr<DnsPacketEndpoin
   }
 
   std::shared_ptr<ChannelSideEndpoint> createdChannelSide;
-  auto rpcRes = co_await _RunningContext->ChannelCall.Call([this, listener, &createdChannelSide]()
+  auto rpcRes = co_await RunInService([this, listener, &createdChannelSide]()
                                                                -> Omni::Fiber::Coroutine<void> {
     if (!_RunningContext.has_value()) {
       co_return;
@@ -458,7 +458,7 @@ auto VpnClient::Start(std::unique_ptr<RoutingMode> routingMode, std::vector<char
   _RunningContext.emplace(*this, std::move(routingMode), std::move(tun), std::move(udpDynMux), std::move(filters),
                           std::move(vpnSplitRule));
 
-  auto err = co_await ServiceBase::Start();
+  auto err = co_await RpcServiceBase::Start();
   if (err) {
     BOOST_LOG_TRIVIAL(error) << "Failed to start VpnClient: " << err.message();
     _Callbacks.OnVpnStateChanged(TunnelState::Failed, err.message());
@@ -475,7 +475,7 @@ auto VpnClient::Stop() -> Omni::Fiber::Coroutine<ErrorCode> {
   }
   _Callbacks.OnVpnStateChanged(TunnelState::Stopping, "VPN stopping");
 
-  auto err = co_await ServiceBase::Stop();
+  auto err = co_await RpcServiceBase::Stop();
   if (err) {
     co_return err;
   }
@@ -553,25 +553,6 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
-auto VpnClient::DoWork() -> Omni::Fiber::Coroutine<void> {
-  BOOST_LOG_TRIVIAL(info) << GetName() << " run loop started";
-
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_RunningContext->ChannelCall.GetServiceAwaitor(), Omni::Fiber::RemoteCall::HandleRequest));
-    if (stopResult) {
-      stopped = true;
-    }
-    if (rpcResult.has_value() && !rpcResult.value()) {
-      stopped = true;
-    }
-  }
-
-  BOOST_LOG_TRIVIAL(info) << GetName() << " run loop finished";
-}
-
 auto VpnClient::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   auto name = GetName();
   BOOST_LOG_TRIVIAL(info) << name << " stopping";
@@ -602,7 +583,6 @@ auto VpnClient::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_await _RunningContext->Tun->Stop();
   co_await _ConnectionTracker->Stop();
   co_await _RunningContext->Mode->Stop();
-  _RunningContext->ChannelCall.DiscardAndClose();
   _RunningContext.reset();
 
   BOOST_LOG_TRIVIAL(info) << name << " stopped";
@@ -768,7 +748,7 @@ auto VpnClient::MigrateTun() -> Omni::Fiber::Coroutine<ErrorCode> {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to create new TUN endpoint during migration";
     co_return Error(AppErrorCategory::kOperationAborted);
   }
-  auto err = co_await _RunningContext->ChannelCall.Call([this, newTun]() -> Omni::Fiber::Coroutine<ErrorCode> {
+  auto err = co_await RunInService([this, newTun]() -> Omni::Fiber::Coroutine<ErrorCode> {
     BOOST_LOG_TRIVIAL(info) << GetName() << ": migrating TUN endpoint";
 
     auto err = co_await newTun->Start();

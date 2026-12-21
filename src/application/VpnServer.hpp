@@ -12,12 +12,11 @@
 #include "EndpointUdpDynMux.hpp"
 #include "Filter.hpp"
 #include "Pipeline.hpp"
-#include "RemoteCall.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 
 namespace gh {
 
-class VpnServer : public ServiceBase, public UdpDynMux::ChannelNotification {
+class VpnServer : public RpcServiceBase, public UdpDynMux::ChannelNotification {
 public:
   VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<UdpDynMux> udpDynMux,
             std::vector<std::shared_ptr<Filter>> filters = {});
@@ -37,7 +36,6 @@ public:
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
-  auto DoWork() -> Omni::Fiber::Coroutine<void> override;
   auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   auto OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> override;
@@ -59,7 +57,6 @@ private:
   std::vector<std::shared_ptr<Filter>> _Filters;
 
   std::map<UdpDynMux::PskType, std::shared_ptr<Endpoint>> _Endpoints;
-  Omni::Fiber::RemoteCall _ChannelCall;
 };
 
 } // namespace gh

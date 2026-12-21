@@ -76,22 +76,10 @@ auto EndpointTunSplitIp::DoWork() -> Omni::Fiber::Coroutine<void> {
                    co_return;
                  });
 
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_ChannelRpc.GetServiceAwaitor(), _ChannelRpc.HandleRequest));
-    if (stopResult) {
-      stopped = true;
-    }
-    if (rpcResult.has_value() && !rpcResult.value()) {
-      stopped = true;
-    }
-  }
+  co_await RpcServiceBase::DoWork();
 }
 
 auto EndpointTunSplitIp::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  _ChannelRpc.DiscardAndClose();
   for (auto& channel : std::exchange(_Channels, {}) | std::ranges::views::values | std::ranges::to<std::set>()) {
     co_await channel->Stop();
   }
@@ -113,7 +101,7 @@ auto EndpointTunSplitIp::CreateChannel(const std::vector<boost::asio::ip::addres
   auto sortedIps = ips;
   std::sort(sortedIps.begin(), sortedIps.end());
 
-  auto reply = co_await _ChannelRpc.Call(
+  auto reply = co_await RunInService(
       [&tun = *this, sortedIps](this auto self) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
         for (auto const& ip : sortedIps) {
           if (tun._Channels.contains(ip)) {
@@ -139,7 +127,7 @@ auto EndpointTunSplitIp::RemoveChannel(std::shared_ptr<EndpointTunSplitIp::Chann
   if (!channel) {
     co_return;
   }
-  co_await _ChannelRpc.Call([this, channel]() -> Omni::Fiber::Coroutine<void> {
+  co_await RunInService([this, channel]() -> Omni::Fiber::Coroutine<void> {
     for (auto const& chIp : channel->GetIps()) {
       _Channels.erase(chIp);
     }

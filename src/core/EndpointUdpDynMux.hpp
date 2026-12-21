@@ -14,13 +14,12 @@
 #include "ErrorCode.hpp"
 #include "Packet.hpp"
 #include "Pipe.hpp"
-#include "RemoteCall.hpp"
 #include "Resolver.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 
 namespace gh {
 
-class UdpDynMux : public ServiceBase, public ResolveFor {
+class UdpDynMux : public RpcServiceBase, public ResolveFor {
 public:
   static constexpr size_t kPskSize = 16;
   using PskType = std::array<uint8_t, kPskSize>;
@@ -125,7 +124,6 @@ private:
   boost::asio::ip::udp::endpoint _Local;
   std::map<UdpDynMux::PskType, std::shared_ptr<Channel>> _Channels;
   std::map<uint16_t, std::shared_ptr<Channel>> _RxIdToChannel;
-  Omni::Fiber::RemoteCall _ChannelRpc;
 
   // Rate limiting timestamps for control errors based on peer address
   std::map<boost::asio::ip::udp::endpoint, std::chrono::steady_clock::time_point> _LastErrorSent;

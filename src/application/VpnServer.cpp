@@ -44,7 +44,7 @@ auto VpnServer::UnregisterPeer(const UdpDynMux::PskType& psk) -> Omni::Fiber::Co
 auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> {
   auto& endpoint = dynamic_cast<VpnServer::Endpoint&>(target);
   BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel established: " << endpoint.UdpChannel->GetName();
-  co_await _ChannelCall.Call([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
+  co_await RunInService([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
     if (endpoint.SessionPipeline) {
       BOOST_LOG_TRIVIAL(warning) << "VpnServer: Client session already exists, cleaning up old session";
       co_await endpoint.SessionPipeline->Stop();
@@ -81,7 +81,7 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
 auto VpnServer::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> {
   auto& endpoint = dynamic_cast<VpnServer::Endpoint&>(target);
   BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel closed: " << endpoint.UdpChannel->GetName();
-  co_await _ChannelCall.Call([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
+  co_await RunInService([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
     if (endpoint.SessionPipeline) {
       BOOST_LOG_TRIVIAL(info) << "VpnServer: Cleaning up disconnected client session";
       co_await endpoint.SessionPipeline->Stop();
@@ -107,23 +107,6 @@ auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
-auto VpnServer::DoWork() -> Omni::Fiber::Coroutine<void> {
-  BOOST_LOG_TRIVIAL(info) << "VpnServer: run loop started";
-
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_ChannelCall.GetServiceAwaitor(), Omni::Fiber::RemoteCall::HandleRequest));
-    if (stopResult) {
-      stopped = true;
-    }
-    if (rpcResult.has_value() && !rpcResult.value()) {
-      stopped = true;
-    }
-  }
-}
-
 auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   // Cleanup all sessions on stop
   BOOST_LOG_TRIVIAL(info) << "VpnServer: Stopping all client sessions";
@@ -137,7 +120,6 @@ auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
       endpoint->TunChannel.reset();
     }
   }
-  _ChannelCall.DiscardAndClose();
 
   BOOST_LOG_TRIVIAL(info) << "VpnServer: run loop exited";
   co_return ErrorCode{};

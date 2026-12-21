@@ -56,7 +56,6 @@ auto UdpMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
       boost::system::error_code ignoreEc;
       _Socket.close(ignoreEc);
     }
-    _ChannelRpc.DiscardAndClose();
     co_return ec;
   }
   co_return ErrorCode{};
@@ -71,22 +70,10 @@ auto UdpMux::DoWork() -> Omni::Fiber::Coroutine<void> {
                                 co_return;
                               });
 
-  bool stopped = false;
-  while (!stopped) {
-    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_ChannelRpc.GetServiceAwaitor(), Omni::Fiber::RemoteCall::HandleRequest));
-    if (stopResult) {
-      stopped = true;
-    }
-    if (rpcResult.has_value() && !rpcResult.value()) {
-      stopped = true;
-    }
-  }
+  co_await RpcServiceBase::DoWork();
 }
 
 auto UdpMux::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  _ChannelRpc.DiscardAndClose();
   for (auto& [id, channel] : std::exchange(_Channels, {})) {
     co_await channel->Stop();
   }
@@ -104,7 +91,7 @@ auto UdpMux::CreateChannel(uint8_t id) -> Omni::Fiber::Coroutine<std::shared_ptr
 
 auto UdpMux::CreateChannel(uint8_t id, std::shared_ptr<ResolverEndpoint> resolver)
     -> Omni::Fiber::Coroutine<std::shared_ptr<UdpMux::Channel>> {
-  auto reply = co_await _ChannelRpc.Call(
+  auto reply = co_await RunInService(
       [&udp = *this, id, resolver](this auto self) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
         std::shared_ptr<Channel> channel;
         if (resolver) {
@@ -131,7 +118,7 @@ auto UdpMux::CreateChannel(uint8_t id, std::shared_ptr<ResolverEndpoint> resolve
 }
 
 auto UdpMux::RemoveChannel(uint8_t id) -> Omni::Fiber::Coroutine<void> {
-  auto result = co_await _ChannelRpc.Call([this, id]() -> Omni::Fiber::Coroutine<void> {
+  auto result = co_await RunInService([this, id]() -> Omni::Fiber::Coroutine<void> {
     auto it = _Channels.find(id);
     assert(it != _Channels.end());
 

@@ -13,15 +13,14 @@
 #include "Coroutine.hpp"
 #include "ErrorCode.hpp"
 #include "InterfaceCommonTypes.hpp"
-#include "RemoteCall.hpp"
-#include "ServiceBase.hpp"
+#include "RpcServiceBase.hpp"
 
 namespace gh::dns {
 
 class DnsUpstream;
 class DnsListener;
 
-class DnsRouter : public ServiceBase {
+class DnsRouter : public RpcServiceBase {
 public:
   struct Configuration {
     std::optional<std::weak_ptr<DnsUpstream>> DefaultRoute;
@@ -65,7 +64,6 @@ private:
 
   Interface::DnsForwarderCallbacks& _Callbacks;
 
-  Omni::Fiber::RemoteCall _Rpc;
   std::vector<RequestContext> _RequestFibers;
   uint64_t _NextRequestId{0};
 
