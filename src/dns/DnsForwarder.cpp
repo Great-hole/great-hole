@@ -11,6 +11,8 @@
 #include "DnsEndpointListener.hpp"
 #include "ErrorCode.hpp"
 #include "InterfaceCommonTypes.hpp"
+#include "Select.hpp"
+#include "SelectPair.hpp"
 #include "Utils/Overload.hpp"
 
 namespace gh::dns {
@@ -39,24 +41,35 @@ auto FromDnsEndpoint(const Interface::DnsEndpoint& dnsEndpoint) -> boost::asio::
   return {boost::asio::ip::make_address_v6(ip6.Bytes), dnsEndpoint.Port};
 }
 
-} // namespace
+template <typename T> auto SameWeakOwner(const std::weak_ptr<T>& lhs, const std::weak_ptr<T>& rhs) -> bool {
+  return !lhs.owner_before(rhs) && !rhs.owner_before(lhs);
+}
 
-DnsForwarder::DnsForwarder(boost::asio::any_io_executor executor, Interface::DnsForwarderConfiguration config,
-                           Interface::DnsForwarderCallbacks& callbacks, std::weak_ptr<SplitRule> vpnSplitRule)
-    : _Executor(std::move(executor)), _VpnSplitRule(std::move(vpnSplitRule)) {
-  std::unordered_map<std::string, std::shared_ptr<DnsUpstream>> upstreamsByName;
-  _Upstreams.reserve(config.Upstreams.size());
-  for (const auto& [name, upstreamConfig] : config.Upstreams) {
-    std::vector<boost::asio::ip::udp::endpoint> servers;
-    servers.reserve(upstreamConfig.ServerEndpoints.size());
-    for (const auto& serverEndpoint : upstreamConfig.ServerEndpoints) {
-      servers.push_back(FromDnsEndpoint(serverEndpoint));
-    }
-    auto upstream = std::make_shared<DnsUpstream>(_Executor, name, std::move(servers), upstreamConfig.Action);
-    _Upstreams.push_back(upstream);
-    upstreamsByName[name] = upstream;
+auto SameRoutingAction(const Interface::RoutingAction& lhs, const Interface::RoutingAction& rhs) -> bool {
+  if (lhs.index() != rhs.index()) {
+    return false;
   }
+  return std::visit(
+      Overload{
+          [](const Interface::ByPassRoute& /*a*/, const Interface::ByPassRoute& /*b*/) -> bool { return true; },
+          [](const Interface::DiscardRoute& /*a*/, const Interface::DiscardRoute& /*b*/) -> bool { return true; },
+          [](const Interface::EndpointRoute& a, const Interface::EndpointRoute& b) -> bool {
+            return SameWeakOwner(a.Endpoint, b.Endpoint);
+          },
+          [](const Interface::SplitRoute& a, const Interface::SplitRoute& b) -> bool {
+            return SameWeakOwner(a.Rules, b.Rules);
+          },
+          [](const Interface::DnsForwardRoute& a, const Interface::DnsForwardRoute& b) -> bool {
+            return SameWeakOwner(a.Listener, b.Listener);
+          },
+          [](const auto& /*a*/, const auto& /*b*/) -> bool { return false; },
+      },
+      lhs, rhs);
+}
 
+auto BuildRouterConfiguration(const Interface::DnsForwarderConfiguration& config,
+                              const std::unordered_map<std::string, std::shared_ptr<DnsUpstream>>& upstreamsByName)
+    -> DnsRouter::Configuration {
   DnsRouter::Configuration routerConfig;
   if (config.DefaultRoute.has_value()) {
     auto defaultIter = upstreamsByName.find(*config.DefaultRoute);
@@ -76,7 +89,28 @@ DnsForwarder::DnsForwarder(boost::asio::any_io_executor executor, Interface::Dns
     }
   }
 
-  _Router = std::make_shared<DnsRouter>(std::move(routerConfig), callbacks);
+  return routerConfig;
+}
+
+} // namespace
+
+DnsForwarder::DnsForwarder(boost::asio::any_io_executor executor, Interface::DnsForwarderConfiguration config,
+                           Interface::DnsForwarderCallbacks& callbacks, std::weak_ptr<SplitRule> vpnSplitRule)
+    : _Executor(std::move(executor)), _VpnSplitRule(std::move(vpnSplitRule)) {
+  std::unordered_map<std::string, std::shared_ptr<DnsUpstream>> upstreamsByName;
+  _Upstreams.reserve(config.Upstreams.size());
+  for (const auto& [name, upstreamConfig] : config.Upstreams) {
+    std::vector<boost::asio::ip::udp::endpoint> servers;
+    servers.reserve(upstreamConfig.ServerEndpoints.size());
+    for (const auto& serverEndpoint : upstreamConfig.ServerEndpoints) {
+      servers.push_back(FromDnsEndpoint(serverEndpoint));
+    }
+    auto upstream = std::make_shared<DnsUpstream>(_Executor, name, std::move(servers), upstreamConfig.Action);
+    _Upstreams.push_back(upstream);
+    upstreamsByName[name] = upstream;
+  }
+
+  _Router = std::make_shared<DnsRouter>(BuildRouterConfiguration(config, upstreamsByName), callbacks);
 
   _Listeners.reserve(config.Listeners.size());
   for (auto& listenerConfig : config.Listeners) {
@@ -97,6 +131,7 @@ DnsForwarder::DnsForwarder(boost::asio::any_io_executor executor, Interface::Dns
 }
 
 DnsForwarder::~DnsForwarder() {
+  _Rpc.DiscardAndClose();
   if (auto splitRule = _VpnSplitRule.lock()) {
     splitRule->RemoveCallback(*this);
   }
@@ -166,6 +201,78 @@ auto DnsForwarder::GetConfiguration() const -> Interface::DnsForwarderConfigurat
   return config;
 }
 
+auto DnsForwarder::UpdateConfiguration(const Interface::DnsForwarderConfiguration& config)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  // Run inside DnsForwarder's own ServiceBase fiber so newly spawned DnsUpstream fibers
+  // remain children of DnsForwarder (required by OmniFiber structured concurrency).
+  ErrorCode updateErr;
+  auto rpcResult = co_await _Rpc.Call([this, &config, &updateErr]() -> Omni::Fiber::Coroutine<void> {
+    std::unordered_map<std::string, std::shared_ptr<DnsUpstream>> existingByName;
+    existingByName.reserve(_Upstreams.size());
+    for (const auto& upstream : _Upstreams) {
+      existingByName.emplace(upstream->GetUpstreamName(), upstream);
+    }
+
+    std::vector<std::shared_ptr<DnsUpstream>> newUpstreams;
+    newUpstreams.reserve(config.Upstreams.size());
+    std::vector<std::shared_ptr<DnsUpstream>> startedNewUpstreams;
+    std::unordered_map<std::string, std::shared_ptr<DnsUpstream>> upstreamsByName;
+    upstreamsByName.reserve(config.Upstreams.size());
+
+    for (const auto& [name, upstreamConfig] : config.Upstreams) {
+      std::vector<boost::asio::ip::udp::endpoint> servers;
+      servers.reserve(upstreamConfig.ServerEndpoints.size());
+      for (const auto& serverEndpoint : upstreamConfig.ServerEndpoints) {
+        servers.push_back(FromDnsEndpoint(serverEndpoint));
+      }
+
+      std::shared_ptr<DnsUpstream> chosenUpstream;
+      if (auto existingIt = existingByName.find(name);
+          existingIt != existingByName.end() && existingIt->second->GetUpstreamServers() == servers &&
+          SameRoutingAction(existingIt->second->GetAction(), upstreamConfig.Action)) {
+        chosenUpstream = existingIt->second;
+      } else {
+        chosenUpstream = std::make_shared<DnsUpstream>(_Executor, name, std::move(servers), upstreamConfig.Action);
+        auto err = co_await chosenUpstream->Start();
+        if (err) {
+          for (auto& started : startedNewUpstreams) {
+            co_await started->Stop();
+          }
+          updateErr = err;
+          co_return;
+        }
+        startedNewUpstreams.push_back(chosenUpstream);
+      }
+
+      newUpstreams.push_back(chosenUpstream);
+      upstreamsByName.emplace(name, chosenUpstream);
+    }
+
+    auto routerConfig = BuildRouterConfiguration(config, upstreamsByName);
+
+    std::vector<std::shared_ptr<DnsUpstream>> oldUpstreamsToStop;
+    for (const auto& existing : _Upstreams) {
+      auto newIt = upstreamsByName.find(existing->GetUpstreamName());
+      if (newIt == upstreamsByName.end() || newIt->second != existing) {
+        oldUpstreamsToStop.push_back(existing);
+      }
+    }
+
+    // Commit atomically on the single Asio fiber thread (no co_await between updates).
+    _Upstreams = std::move(newUpstreams);
+    _Router->UpdateRoutes(std::move(routerConfig));
+
+    for (auto& oldUpstream : oldUpstreamsToStop) {
+      co_await oldUpstream->Stop();
+    }
+  });
+
+  if (!rpcResult.has_value()) {
+    co_return std::make_error_code(std::errc::not_connected);
+  }
+  co_return updateErr;
+}
+
 auto DnsForwarder::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   std::vector<std::shared_ptr<DnsUpstream>> startedUpstreams;
   for (auto& upstream : _Upstreams) {
@@ -210,9 +317,28 @@ auto DnsForwarder::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
-auto DnsForwarder::DoWork() -> Omni::Fiber::Coroutine<void> { co_await _Service.value()._Stop.GetFiberCancelEvent(); }
+auto DnsForwarder::DoWork() -> Omni::Fiber::Coroutine<void> {
+  bool stopped = false;
+  while (!stopped) {
+    auto [stopResult, rpcResult] = co_await Omni::Fiber::Select(
+        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), [] -> void {}),
+        Omni::Fiber::SelectPair(_Rpc.GetServiceAwaitor(), [](auto req) -> Omni::Fiber::Coroutine<bool> {
+          if (!req.has_value()) {
+            co_return false;
+          }
+          co_await req.value()();
+          co_return true;
+        }));
+
+    if (stopResult.has_value() || (rpcResult.has_value() && !rpcResult.value())) {
+      stopped = true;
+    }
+  }
+}
 
 auto DnsForwarder::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
+  _Rpc.DiscardAndClose();
+
   if (auto splitRule = _VpnSplitRule.lock()) {
     splitRule->RemoveCallback(*this);
   }

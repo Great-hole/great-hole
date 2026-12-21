@@ -40,6 +40,8 @@ public:
   [[nodiscard]] auto GetRoutes() const -> const auto& { return _Routes; }
   [[nodiscard]] auto GetDefaultRoute() const -> const auto& { return _DefaultRoute; }
 
+  void UpdateRoutes(Configuration config);
+
   using ResponseCallback = std::function<Omni::Fiber::Coroutine<void>(std::vector<uint8_t>)>;
 
   [[nodiscard]] auto Route(const std::string& domain) const -> std::optional<std::shared_ptr<DnsUpstream>>;

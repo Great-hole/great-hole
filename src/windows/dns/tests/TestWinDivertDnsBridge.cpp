@@ -272,4 +272,122 @@ TEST(WinDivertDnsBridgeTest, Scenario2ProcessDnsPolicyFullNatAndFallbacks) {
   EXPECT_TRUE(std::holds_alternative<VpnClient::Mark::Discard>(markExpired->GetValue()));
 }
 
+TEST(WinDivertDnsBridgeTest, UpdateConfigurationValidationAndDohActionReload) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+  bool testDone = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    StubSystemDnsMonitor dnsMonitor;
+    const auto sysDns4 = boost::asio::ip::make_address_v4("192.168.1.1");
+    dnsMonitor.Servers4.insert(sysDns4);
+
+    auto vpnSplitRule = std::make_shared<SplitRule>("Vpn");
+    auto dnsCacheSplitRule = std::make_shared<SplitRule>("DnsCache");
+    auto sessionA = MakeTestSession("127.0.0.1:51820");
+    auto sessionB = MakeTestSession("127.0.0.1:51821");
+
+    Interface::WinDivertDnsConfiguration initialConfig{
+        .ForwarderConfig =
+            {
+                .Upstreams =
+                    {
+                        {"tagA",
+                         {.ServerEndpoints = {{.Address = Interface::Ip4Address{{1, 1, 1, 1}}, .Port = 53}},
+                          .Action = Interface::EndpointRoute{.Endpoint = sessionA}}},
+                    },
+                .DefaultRoute = "tagA",
+            },
+        .DohAction = Interface::EndpointRoute{.Endpoint = sessionA},
+    };
+    DummyDnsCallbacks callbacks;
+
+    auto bridge = std::make_shared<WinDivertDnsBridge>(io.get_executor(), dnsMonitor, vpnSplitRule, dnsCacheSplitRule,
+                                                       std::move(initialConfig), callbacks);
+
+    // Updating before Start() returns not_connected.
+    EXPECT_EQ(co_await bridge->UpdateConfiguration(Interface::WinDivertDnsConfiguration{}),
+              std::make_error_code(std::errc::not_connected));
+
+    EXPECT_FALSE(co_await bridge->Start());
+
+    const auto local4 = boost::asio::ip::make_address_v4("192.168.1.50");
+    auto listenerBefore = std::get<Interface::DnsForwardRoute>(dnsCacheSplitRule->Resolve(
+                                                                    ConnectionTracker::Ip4UdpKey{
+                                                                        .LocalAddress = local4,
+                                                                        .RemoteAddress = sysDns4,
+                                                                        .LocalPort = 52000,
+                                                                        .RemotePort = 53,
+                                                                    }))
+                              .Listener.lock();
+    EXPECT_NE(listenerBefore, nullptr);
+    const uint16_t portBefore = bridge->GetDnsForwarderConfiguration().Upstreams.at("tagA").LocalPort;
+
+    // Rejects UDP listener configuration.
+    Interface::WinDivertDnsConfiguration invalidConfig{
+        .ForwarderConfig =
+            {
+                .Listeners =
+                    {
+                        Interface::DnsListenerConfiguration{
+                            .LocalEndpoint = {.Address = Interface::Ip4Address{{127, 0, 0, 1}}, .Port = 5353},
+                        },
+                    },
+            },
+    };
+    EXPECT_EQ(co_await bridge->UpdateConfiguration(invalidConfig), std::make_error_code(std::errc::invalid_argument));
+
+    // Valid update switches both upstream EndpointRoute and DohAction to sessionB.
+    Interface::WinDivertDnsConfiguration updatedConfig{
+        .ForwarderConfig =
+            {
+                .Upstreams =
+                    {
+                        {"tagA",
+                         {.ServerEndpoints = {{.Address = Interface::Ip4Address{{1, 1, 1, 1}}, .Port = 53}},
+                          .Action = Interface::EndpointRoute{.Endpoint = sessionB}}},
+                    },
+                .DefaultRoute = "tagA",
+            },
+        .DohAction = Interface::EndpointRoute{.Endpoint = sessionB},
+    };
+    EXPECT_FALSE(co_await bridge->UpdateConfiguration(updatedConfig));
+
+    // Listener stays alive with identical identity, while tagA binds a new local port.
+    auto listenerAfter = std::get<Interface::DnsForwardRoute>(dnsCacheSplitRule->Resolve(
+                                                                   ConnectionTracker::Ip4UdpKey{
+                                                                       .LocalAddress = local4,
+                                                                       .RemoteAddress = sysDns4,
+                                                                       .LocalPort = 52001,
+                                                                       .RemotePort = 53,
+                                                                   }))
+                             .Listener.lock();
+    EXPECT_EQ(listenerAfter, listenerBefore);
+    const uint16_t portAfter = bridge->GetDnsForwarderConfiguration().Upstreams.at("tagA").LocalPort;
+    EXPECT_NE(portAfter, portBefore);
+
+    // DoH action now points to sessionB.
+    auto dohAction = dnsCacheSplitRule->Resolve(ConnectionTracker::Ip4TcpKey{
+        .LocalAddress = local4,
+        .RemoteAddress = sysDns4,
+        .LocalPort = 52002,
+        .RemotePort = 443,
+    });
+    EXPECT_TRUE(std::holds_alternative<Interface::EndpointRoute>(dohAction));
+    if (std::holds_alternative<Interface::EndpointRoute>(dohAction)) {
+      EXPECT_EQ(std::get<Interface::EndpointRoute>(dohAction).Endpoint.lock(), sessionB);
+    }
+
+    listenerBefore.reset();
+    listenerAfter.reset();
+    EXPECT_FALSE(co_await bridge->Stop());
+    testDone = true;
+    co_return;
+  });
+
+  io.run();
+  EXPECT_TRUE(testDone);
+}
+
 } // namespace gh::windows::dns::tests

@@ -32,6 +32,7 @@ auto bridge = std::make_shared<gh::windows::dns::WinDivertDnsBridge>(
 
 auto err = co_await bridge->Start();
 auto activeConfig = bridge->GetDnsForwarderConfiguration();
+auto updateErr = co_await bridge->UpdateConfiguration(updatedWinDivertDnsConfig);
 co_await bridge->Stop();
 ```
 

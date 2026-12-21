@@ -14,6 +14,7 @@
 #include "DnsUpstream.hpp"
 #include "ErrorCode.hpp"
 #include "InterfaceCommonTypes.hpp"
+#include "RemoteCall.hpp"
 #include "ServiceBase.hpp"
 #include "SplitRule.hpp"
 
@@ -33,6 +34,7 @@ public:
   [[nodiscard]] auto GetName() const -> std::string override { return "DnsForwarder"; }
 
   [[nodiscard]] auto GetConfiguration() const -> Interface::DnsForwarderConfiguration;
+  auto UpdateConfiguration(const Interface::DnsForwarderConfiguration& config) -> Omni::Fiber::Coroutine<ErrorCode>;
   [[nodiscard]] auto GetEndpointListener() const -> std::weak_ptr<DnsPacketEndpoint> { return _EndpointListener; }
   [[nodiscard]] auto Resolve(const ConnectionTracker::ConnectionKey& key) const
       -> std::optional<Interface::RoutingAction> override;
@@ -50,6 +52,7 @@ private:
   std::vector<std::shared_ptr<DnsListenerBase>> _Listeners;
   std::weak_ptr<DnsPacketEndpoint> _EndpointListener;
   std::vector<std::shared_ptr<DnsUpstream>> _Upstreams;
+  Omni::Fiber::RemoteCall _Rpc;
 };
 
 } // namespace gh::dns

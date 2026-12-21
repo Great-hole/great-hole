@@ -41,6 +41,27 @@ auto WinDivertDnsBridge::GetDnsForwarderConfiguration() const -> Interface::DnsF
   return _DnsForwarder->GetConfiguration();
 }
 
+auto WinDivertDnsBridge::UpdateConfiguration(const Interface::WinDivertDnsConfiguration& config)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (!config.ForwarderConfig.Listeners.empty() &&
+      !(config.ForwarderConfig.Listeners.size() == 1 &&
+        std::holds_alternative<Interface::DnsEndpointListenerConfiguration>(config.ForwarderConfig.Listeners.front()))) {
+    co_return std::make_error_code(std::errc::invalid_argument);
+  }
+  if (!_DnsForwarder) {
+    co_return std::make_error_code(std::errc::not_connected);
+  }
+
+  auto errDns = co_await _DnsForwarder->UpdateConfiguration(config.ForwarderConfig);
+  if (errDns) {
+    co_return errDns;
+  }
+
+  _Config = config;
+  co_await windows::network::DnsCacheServiceMonitor::TryFlushWindowsDnsCache(_Executor);
+  co_return ErrorCode{};
+}
+
 auto WinDivertDnsBridge::Resolve(const ConnectionTracker::ConnectionKey& key) const
     -> std::optional<Interface::RoutingAction> {
   auto resolveUdp = [this](const auto& remoteAddress, uint16_t remotePort) -> std::optional<Interface::RoutingAction> {

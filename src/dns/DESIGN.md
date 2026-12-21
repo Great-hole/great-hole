@@ -24,7 +24,7 @@ The `DnsForwarder` module provides a multi-upstream DNS forwarding service desig
 
 4. **OmniFiber Concurrency & Structured Concurrency**:
    - Built on `OmniFiber` coroutines and `gh::ServiceBase`.
-   - Immutable service topology established at construction time, avoiding runtime lock contention or complex mutation state machines.
+   - Listener topology is fixed at construction time; upstreams and routing rules support lock-free hot-reloading on the single Boost.Asio fiber thread via `DnsForwarder::UpdateConfiguration()` (in-place upstream swap).
    - Concurrently processes incoming client queries by spawning managed child fibers per request.
 
 ---
@@ -193,10 +193,8 @@ The `DnsForwarder` module provides a multi-upstream DNS forwarding service desig
 
 `DnsRouter` is a `gh::ServiceBase` subclass that coordinates domain matching, request queueing, and concurrent query fiber execution.
 
-- **Construction-Time Configuration (`DnsRouter::Configuration`)**:
-  - Receives `Configuration` containing `DefaultRoute` (`std::optional<std::weak_ptr<DnsUpstream>>`) and `Routes` (`std::unordered_map<std::string, std::weak_ptr<DnsUpstream>>`).
-  - Receives a mandatory reference `DnsForwarderCallbacks& callbacks` stored as `_Callbacks`.
-  - Normalizes domain keys upon construction and stores them immutably; mutation functions are omitted to guarantee thread-safe and race-free routing.
+- **Route Table Updates (`UpdateRoutes`)**:
+  - Replaces `_DefaultRoute` and `_Routes` atomically on the single Boost.Asio fiber thread by building a normalized map and swapping it in (called by both the constructor and `DnsForwarder::UpdateConfiguration()`).
 - **Domain Normalization (`NormalizeDomain`)**:
   - Converts all characters to lowercase (`std::tolower`).
   - Strips trailing dots (e.g., `"example.com."` -> `"example.com"`).
@@ -299,6 +297,12 @@ The `DnsForwarder` module provides a multi-upstream DNS forwarding service desig
 - **`SplitRule::Callback` Integration**:
   - Implements `Resolve(const ConnectionTracker::ConnectionKey& key)` to match UDP `LocalPort` (`Ip4UdpKey` / `Ip6UdpKey`) against each `DnsUpstream::GetLocalPort()` and return `upstream->GetAction()`.
   - Registers `*this` with `_VpnSplitRule` via `AddCallback` in `DoStart()` after all upstreams have bound their sockets, and unregisters via `RemoveCallback` in `DoGracefulStop()`.
+- **Hot-Reload (`UpdateConfiguration`)**:
+  - Dispatches through `DnsForwarder::_Rpc` (serviced in `DoWork()`) so newly started/stopped `DnsUpstream` fibers remain children of `DnsForwarder`'s own `ServiceBase` fiber (required by OmniFiber structured concurrency) and concurrent updates are serialized.
+  - Reuses existing `DnsUpstream` instances whose name, `ServerEndpoints`, and `RoutingAction` (compared via `std::weak_ptr::owner_before` identity for `EndpointRoute`/`SplitRoute`/`DnsForwardRoute`) are unchanged, preserving their bound local ports and in-flight queries.
+  - Starts new `DnsUpstream` instances for added or modified entries (rolling back newly started instances if any `Start()` fails). Binding a new ephemeral local port guarantees `ConnectionTracker` re-evaluates `SplitRule::Callback::Resolve()` instead of reusing a stale cached `Mark` from the old port.
+  - Commits `_Upstreams` and `_Router->UpdateRoutes(...)` synchronously with no `co_await` between them, then stops removed/replaced upstreams (canceling their pending queries with `ECANCELED`).
+  - Existing listeners (`_Listeners` / `_EndpointListener`) are never recreated, keeping cached `DnsForwardRoute` weak pointers valid.
 - **Configuration Exposure (`GetConfiguration`)**:
   - Returns `gh::Interface::DnsForwarderConfiguration` containing:
     - Active listener local endpoints.

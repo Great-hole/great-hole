@@ -58,6 +58,7 @@ public:
                          const WinDivertDnsConfiguration& dnsConfig, DnsForwarderCallbacks& dnsCallbacks)
       -> std::error_code override;
   auto GetDnsForwarderConfiguration() -> DnsForwarderConfiguration override;
+  auto UpdateDnsForwarderConfiguration(const WinDivertDnsConfiguration& dnsConfig) -> std::error_code override;
 
   // Policy Interface
   auto AddPathPolicy(const ProcessPolicy& policy) -> std::expected<void, std::string> override;
@@ -367,6 +368,29 @@ auto PlatformImpl::GetDnsForwarderConfiguration() -> DnsForwarderConfiguration {
       co_return;
     }
     promise.set_value(DnsForwarderConfiguration{});
+    co_return;
+  });
+  return future.get();
+}
+
+auto PlatformImpl::UpdateDnsForwarderConfiguration(const WinDivertDnsConfiguration& dnsConfig) -> std::error_code {
+  std::promise<std::error_code> promise;
+  auto future = promise.get_future();
+  _TaskQueue.Push([&promise, &dnsConfig](auto& context) -> Omni::Fiber::Coroutine<void> {
+    if (!context.Client) {
+      promise.set_value(std::make_error_code(std::errc::not_connected));
+      co_return;
+    }
+    auto activeMode = context.Client->GetRoutingMode();
+    if (!activeMode.has_value()) {
+      promise.set_value(std::make_error_code(std::errc::not_connected));
+      co_return;
+    }
+    if (auto* winDivertMode = dynamic_cast<gh::RoutingModeWinDivert*>(&activeMode->get())) {
+      promise.set_value(co_await winDivertMode->UpdateDnsForwarderConfiguration(dnsConfig));
+      co_return;
+    }
+    promise.set_value(std::make_error_code(std::errc::not_connected));
     co_return;
   });
   return future.get();

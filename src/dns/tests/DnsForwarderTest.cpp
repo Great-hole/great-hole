@@ -1573,3 +1573,174 @@ TEST(DnsForwarderTest, DestroyUnstartedDnsEndpointListenerDoesNotAbort) {
     EXPECT_EQ(listener->GetName(), "DnsEndpointListener");
   }
 }
+
+TEST(DnsForwarderTest, UpdateConfigurationSwapsChangedUpstreamsAndKeepsUnchangedAndListener) {
+  boost::asio::io_context ioContext;
+  Omni::Fiber::AsioExecutor executor(ioContext.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto& currentFiber = co_await Omni::Fiber::GetCurrentOmniFiber();
+
+    auto spawnMockDnsServer = [&](boost::asio::ip::udp::socket& sock, std::array<uint8_t, 4> answerIp,
+                                  const std::string& name) {
+      sock.open(boost::asio::ip::udp::v4());
+      sock.bind(boost::asio::ip::udp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+      return currentFiber.Spawn(name, [&sock, answerIp]() -> Omni::Fiber::Coroutine<void> {
+        while (true) {
+          std::vector<uint8_t> buf(2048);
+          boost::asio::ip::udp::endpoint clientEp;
+          auto [ec, n] = co_await sock.async_receive_from(boost::asio::buffer(buf), clientEp, Omni::Fiber::AsioUseFiber);
+          if (ec) {
+            break;
+          }
+          auto req = DnsPacket::Parse(std::span<const uint8_t>(buf.data(), n));
+          if (!req || req->Questions.empty()) {
+            continue;
+          }
+          DnsPacket resp;
+          resp.Header.Id = req->Header.Id;
+          resp.Header.SetResponse(true);
+          resp.Questions = req->Questions;
+          resp.Answers.push_back(DnsResourceRecord{
+              .Name = req->GetPrimaryQName(),
+              .Type = static_cast<uint16_t>(DnsType::A),
+              .Ttl = 60,
+              .RData = {answerIp[0], answerIp[1], answerIp[2], answerIp[3]},
+          });
+          auto wire = SerializeTestPacket(resp);
+          co_await sock.async_send_to(boost::asio::buffer(wire), clientEp, Omni::Fiber::AsioUseFiber);
+        }
+      });
+    };
+
+    boost::asio::ip::udp::socket mockOldSock(ioContext.get_executor());
+    boost::asio::ip::udp::socket mockNewSock(ioContext.get_executor());
+    auto oldMockFiber = spawnMockDnsServer(mockOldSock, {10, 0, 0, 1}, "MockOld");
+    auto newMockFiber = spawnMockDnsServer(mockNewSock, {10, 0, 0, 2}, "MockNew");
+    const auto oldMockEp = mockOldSock.local_endpoint();
+    const auto newMockEp = mockNewSock.local_endpoint();
+
+    auto vpnSplitRule = std::make_shared<SplitRule>("Vpn");
+    Interface::DnsForwarderConfiguration initialConfig{
+        .Listeners = {Interface::DnsEndpointListenerConfiguration{}},
+        .Upstreams =
+            {
+                {"unchanged", {.ServerEndpoints = {ToDnsEndpoint(oldMockEp)}, .Action = Interface::ByPassRoute{}}},
+                {"swapped", {.ServerEndpoints = {ToDnsEndpoint(oldMockEp)}, .Action = Interface::ByPassRoute{}}},
+                {"removed", {.ServerEndpoints = {ToDnsEndpoint(oldMockEp)}, .Action = Interface::DiscardRoute{}}},
+            },
+        .DefaultRoute = "unchanged",
+        .Routes = {{"swap.test", "swapped"}},
+    };
+
+    TestDnsForwarderCallbacks callbacks;
+    auto forwarder =
+        std::make_shared<DnsForwarder>(ioContext.get_executor(), std::move(initialConfig), callbacks, vpnSplitRule);
+    EXPECT_FALSE(co_await forwarder->Start());
+
+    auto initialListener = forwarder->GetEndpointListener().lock();
+    EXPECT_NE(initialListener, nullptr);
+    const auto beforeCfg = forwarder->GetConfiguration();
+    const uint16_t unchangedPortBefore = beforeCfg.Upstreams.at("unchanged").LocalPort;
+    const uint16_t swappedPortBefore = beforeCfg.Upstreams.at("swapped").LocalPort;
+    const uint16_t removedPortBefore = beforeCfg.Upstreams.at("removed").LocalPort;
+    EXPECT_GT(unchangedPortBefore, 0U);
+    EXPECT_GT(swappedPortBefore, 0U);
+    EXPECT_GT(removedPortBefore, 0U);
+
+    // Update: keep "unchanged", change server+action of "swapped", remove "removed", add "added".
+    Interface::DnsForwarderConfiguration updatedConfig{
+        .Listeners = {Interface::DnsEndpointListenerConfiguration{}},
+        .Upstreams =
+            {
+                {"unchanged", {.ServerEndpoints = {ToDnsEndpoint(oldMockEp)}, .Action = Interface::ByPassRoute{}}},
+                {"swapped", {.ServerEndpoints = {ToDnsEndpoint(newMockEp)}, .Action = Interface::DiscardRoute{}}},
+                {"added", {.ServerEndpoints = {ToDnsEndpoint(newMockEp)}, .Action = Interface::DiscardRoute{}}},
+            },
+        .DefaultRoute = "unchanged",
+        .Routes = {{"swap.test", "swapped"}, {"added.test", "added"}},
+    };
+
+    EXPECT_FALSE(co_await forwarder->UpdateConfiguration(updatedConfig));
+
+    // Endpoint listener identity must remain unchanged so dnscache conntrack entries stay valid.
+    EXPECT_EQ(forwarder->GetEndpointListener().lock(), initialListener);
+
+    const auto afterCfg = forwarder->GetConfiguration();
+    EXPECT_EQ(afterCfg.Upstreams.size(), 3U);
+    EXPECT_FALSE(afterCfg.Upstreams.contains("removed"));
+    EXPECT_TRUE(afterCfg.Upstreams.contains("unchanged"));
+    EXPECT_TRUE(afterCfg.Upstreams.contains("swapped"));
+    EXPECT_TRUE(afterCfg.Upstreams.contains("added"));
+
+    // Unchanged upstream reuses its bound socket/port; modified upstream gets a new ephemeral port.
+    EXPECT_EQ(afterCfg.Upstreams.at("unchanged").LocalPort, unchangedPortBefore);
+    EXPECT_NE(afterCfg.Upstreams.at("swapped").LocalPort, swappedPortBefore);
+    EXPECT_GT(afterCfg.Upstreams.at("added").LocalPort, 0U);
+
+    // SplitRule::Resolve reflects the new upstream port & action and no longer matches removed/old ports.
+    const auto localAddr = boost::asio::ip::make_address_v4("127.0.0.1");
+    const auto remoteAddr = boost::asio::ip::make_address_v4("8.8.8.8");
+    EXPECT_TRUE(std::holds_alternative<Interface::DiscardRoute>(vpnSplitRule->Resolve(ConnectionTracker::Ip4UdpKey{
+        .LocalAddress = localAddr,
+        .RemoteAddress = remoteAddr,
+        .LocalPort = afterCfg.Upstreams.at("swapped").LocalPort,
+        .RemotePort = 53,
+    })));
+    EXPECT_TRUE(std::holds_alternative<Interface::ByPassRoute>(vpnSplitRule->Resolve(ConnectionTracker::Ip4UdpKey{
+        .LocalAddress = localAddr,
+        .RemoteAddress = remoteAddr,
+        .LocalPort = removedPortBefore,
+        .RemotePort = 53,
+    })));
+
+    // Query through the preserved endpoint listener routes swap.test to MockNew (10.0.0.2).
+    if (initialListener != nullptr) {
+      Cancel cancel;
+      DnsPacket query;
+      query.Header.Id = 0x7001;
+      query.Questions.push_back(DnsQuestion{.QName = "swap.test", .QType = static_cast<uint16_t>(DnsType::A)});
+      auto queryPkt = BuildUdpReplyPacket(
+          UdpPacketMeta{.SrcAddress = boost::asio::ip::make_address_v4("192.168.1.1"),
+                        .DstAddress = boost::asio::ip::make_address_v4("192.168.1.50"),
+                        .SrcPort = 53,
+                        .DstPort = 54200},
+          SerializeTestPacket(query));
+      EXPECT_TRUE(queryPkt.has_value());
+      if (queryPkt.has_value()) {
+        EXPECT_FALSE(co_await initialListener->Write(*queryPkt, cancel));
+
+        Packet reply;
+        EXPECT_FALSE(co_await initialListener->Read(reply, cancel));
+        auto extracted = ExtractUdpPayload(reply.Data());
+        EXPECT_TRUE(extracted.has_value());
+        if (extracted.has_value()) {
+          auto parsed = DnsPacket::Parse(extracted->Payload);
+          EXPECT_TRUE(parsed.has_value());
+          if (parsed.has_value()) {
+            EXPECT_EQ(parsed->Answers.size(), 1U);
+            if (!parsed->Answers.empty()) {
+              EXPECT_EQ(parsed->Answers[0].RData, (std::vector<uint8_t>{10, 0, 0, 2}));
+            }
+          }
+        }
+      }
+    }
+
+    initialListener.reset();
+    co_await forwarder->Stop();
+    mockOldSock.close();
+    mockNewSock.close();
+    co_await currentFiber.Join(oldMockFiber);
+    co_await currentFiber.Join(newMockFiber);
+
+    testPassed = true;
+    co_return;
+  });
+
+  ioContext.run();
+  EXPECT_TRUE(testPassed);
+}

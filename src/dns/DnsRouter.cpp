@@ -17,19 +17,27 @@
 namespace gh::dns {
 
 DnsRouter::DnsRouter(DnsRouter::Configuration config, Interface::DnsForwarderCallbacks& callbacks)
-    : _DefaultRoute(std::move(config.DefaultRoute)), _Callbacks(callbacks) {
-  _Routes.reserve(config.Routes.size());
-  for (auto&& [domainSuffix, client] : config.Routes) {
-    std::string norm = NormalizeDomain(domainSuffix);
-    if (norm.empty()) {
-      _DefaultRoute = std::move(client);
-    } else {
-      _Routes[std::move(norm)] = std::move(client);
-    }
-  }
+    : _Callbacks(callbacks) {
+  UpdateRoutes(std::move(config));
 }
 
 DnsRouter::~DnsRouter() { _Rpc.DiscardAndClose(); }
+
+void DnsRouter::UpdateRoutes(DnsRouter::Configuration config) {
+  std::optional<std::weak_ptr<DnsUpstream>> newDefaultRoute = std::move(config.DefaultRoute);
+  std::unordered_map<std::string, std::weak_ptr<DnsUpstream>> newRoutes;
+  newRoutes.reserve(config.Routes.size());
+  for (auto&& [domainSuffix, client] : config.Routes) {
+    std::string norm = NormalizeDomain(domainSuffix);
+    if (norm.empty()) {
+      newDefaultRoute = std::move(client);
+    } else {
+      newRoutes[std::move(norm)] = std::move(client);
+    }
+  }
+  _DefaultRoute = std::move(newDefaultRoute);
+  _Routes = std::move(newRoutes);
+}
 
 auto DnsRouter::NormalizeDomain(const std::string& domain) -> std::string {
   std::string norm = domain;

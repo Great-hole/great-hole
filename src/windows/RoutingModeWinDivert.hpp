@@ -43,6 +43,8 @@ public:
   auto CreateEndpoint(boost::asio::any_io_executor executor) -> std::shared_ptr<Endpoint> override;
 
   [[nodiscard]] auto GetDnsForwarderConfiguration() const -> Interface::DnsForwarderConfiguration;
+  auto UpdateDnsForwarderConfiguration(const Interface::WinDivertDnsConfiguration& dnsConfig)
+      -> Omni::Fiber::Coroutine<ErrorCode>;
 
   auto SelectOutput(const ConnectionTracker::ConnectionKey& key)
       -> std::optional<ConnectionTracker::Selector::Action> override;

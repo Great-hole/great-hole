@@ -102,6 +102,14 @@ auto RoutingModeWinDivert::GetDnsForwarderConfiguration() const -> Interface::Dn
   return _DnsBridge->GetDnsForwarderConfiguration();
 }
 
+auto RoutingModeWinDivert::UpdateDnsForwarderConfiguration(const Interface::WinDivertDnsConfiguration& dnsConfig)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (!_DnsBridge) {
+    co_return std::make_error_code(std::errc::not_connected);
+  }
+  co_return co_await _DnsBridge->UpdateConfiguration(dnsConfig);
+}
+
 auto RoutingModeWinDivert::SelectOutput(const ConnectionTracker::ConnectionKey& key)
     -> std::optional<ConnectionTracker::Selector::Action> {
   using Action = ConnectionTracker::Selector::Action;

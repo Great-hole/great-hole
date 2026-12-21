@@ -24,7 +24,11 @@ This document describes the internal architecture and design decisions of `gh::w
    - Calls `DnsCacheServiceMonitor::TryFlushWindowsDnsCache(_Executor)` asynchronously off the event loop to evict stale OS DNS cache entries.
 2. **`DoWork()`**:
    - Suspends on `_Service.value()._Stop.GetFiberCancelEvent()`.
-3. **`DoGracefulStop()`**:
+3. **`UpdateConfiguration(const Interface::WinDivertDnsConfiguration&)`**:
+   - Validates `ForwarderConfig.Listeners` (`0` entries or `1` `DnsEndpointListenerConfiguration{}`; otherwise returns `std::errc::invalid_argument`).
+   - Returns `std::errc::not_connected` if `_DnsForwarder` is not running.
+   - Delegates to `DnsForwarder::UpdateConfiguration()` (swapping only changed/new upstreams while keeping the existing `DnsEndpointListener` alive), updates `_Config` (`DohAction`), and asynchronously calls `DnsCacheServiceMonitor::TryFlushWindowsDnsCache(_Executor)`.
+4. **`DoGracefulStop()`**:
    - Unregisters `*this` from `_DnsCacheSplitRule` (also guarded in `~WinDivertDnsBridge()`).
    - Stops and resets `_DnsForwarder` (invalidating any cached `DnsForwardRoute` weak pointers in `ConnectionTracker`).
    - Calls `DnsCacheServiceMonitor::TryFlushWindowsDnsCache(_Executor)` to restore clean OS DNS resolution.
