@@ -10,6 +10,7 @@ foreach(suffix "" "-asan")
 
   add_library(${target} STATIC
     ServiceBase.cpp
+    RpcServiceBase.cpp
     ErrorCode.cpp
     Logger.cpp
   )

@@ -29,6 +29,15 @@ The lifecycle is controlled by the `Stop()` method, which performs the following
 ### Ownership & Destruction Invariant
 `ServiceBase` intentionally does **not** inherit `std::enable_shared_from_this` and does not require `std::shared_ptr` ownership—subclasses can be owned by `std::unique_ptr`, `std::shared_ptr`, or direct member/stack storage. Because `OmniFiber` enforces structured parent-child concurrency, the owner fiber must call `Stop()` to join `_Fiber` before destroying the service; `~ServiceBase()` asserts `!_Service.has_value()` in debug builds to catch premature destruction.
 
+### `RpcServiceBase` Lifecycle & `RemoteCall` Pattern
+Across GreatHole, multiple services (e.g., `VpnClient`, `VpnServer`, `EndpointTunSplitIp`, `EndpointUdp`, `EndpointUdpMux`, `EndpointUdpDynMux`, `DnsForwarder`, `DnsRouter`) serialize cross-fiber calls onto their own worker fiber by pairing `ServiceBase::_Stop` with `Omni::Fiber::RemoteCall::GetServiceAwaitor()` inside `Omni::Fiber::Select`.
+
+`RpcServiceBase` extracts this shared pattern into a subclass of `ServiceBase` (so non-RPC services do not pay for an unused `RemoteCall`):
+- `_Rpc` is stored in `std::optional<Omni::Fiber::RemoteCall>`, emplaced in `Start()` before delegating to `ServiceBase::Start()`, and closed/reset either when `Start()` fails (including when `DoStart()` throws) or in `Stop()` after `ServiceBase::Stop()` joins the worker fiber.
+- `Stop()` calls `CloseRpc()` (`DiscardAndClose()`) before `ServiceBase::Stop()` so pending RPC callers wake up with `CallFailed` instead of deadlocking during shutdown.
+- `~RpcServiceBase()` asserts `!_Rpc.has_value()`, matching `ServiceBase`'s destruction invariant and ensuring `RemoteCall::~RemoteCall()`'s closed-pipe assertion holds.
+- `DoWork()` remains `virtual` so services with additional `Select` awaitors (such as `DnsRouter` waiting on `currentFiber.ChildAwaitor()`) can override it using `GetRpcAwaitor()`.
+
 ---
 
 ## 2. Zero-Overhead `StateMachine` Design

@@ -40,6 +40,18 @@ Fibers in `OmniFiber` enforce structured parent-child concurrency invariants:
 
 ---
 
+## 2a. `RpcServiceBase` (Services with Internal RPC)
+
+For services that serialize operations onto their own service fiber using `Omni::Fiber::RemoteCall`, inherit from `gh::RpcServiceBase` (`RpcServiceBase.hpp`) instead of managing a `RemoteCall` member and `Select` loop manually.
+
+- **`Start()` / `Stop()`**: Automatically allocates `_Rpc` for the run, closes and resets it on `Start()` failure or `Stop()`, and supports restarting the service cleanly.
+- **`RunInService(func)`**: Protected helper that dispatches a coroutine lambda onto the service fiber via `_Rpc->Call(...)` and returns `std::expected<Reply, Omni::Fiber::RemoteCall::CallFailed>`. If the service is not running, it returns `CallFailed`.
+- **`DoWork()`**: Virtual default implementation that loops on `Omni::Fiber::Select` with `_Service.value()._Stop.GetFiberCancelEvent()` and `_Rpc.value().GetServiceAwaitor()` using `Omni::Fiber::RemoteCall::HandleRequest`.
+- **Custom `DoWork()`**: Subclasses that need to multiplex extra awaitors (e.g. `currentFiber.ChildAwaitor()`) can override `DoWork()` and call `GetRpcAwaitor()` with `Omni::Fiber::RemoteCall::HandleRequest`.
+- **`CloseRpc()`**: Idempotent protected helper to close `_Rpc` early during shutdown (e.g. before stopping child services in `DoGracefulStop()`).
+
+---
+
 ## 3. Zero-Overhead Template `StateMachine`
 
 `StateMachine` provides a compile-time state machine abstraction with zero heap allocation and type-safe state transitions.
