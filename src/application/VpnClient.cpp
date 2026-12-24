@@ -123,7 +123,8 @@ VpnClient::RunningContext::RunningContext(VpnClient& parent, std::unique_ptr<Rou
       Graph(std::make_shared<PipelineGraph>(std::format("VpnClientGraph[{}]", UdpDynMux->GetName()))),
       OsEndpoint(std::make_shared<EndpointNode>(Tun, std::format("OsEndpoint[{}]", Tun->GetName()))),
       OsFanIn(std::make_shared<FanInNode>("OsFanIn", OsEndpoint->GetOutputSink())),
-      OutboundRouter(std::make_shared<VpnOutboundNode>("VpnOutboundRouter", *parent._ConnectionTracker, *Mode)) {
+      OutboundRouter(
+          std::make_shared<VpnOutboundNode>("VpnOutboundRouter", *parent._ConnectionTracker, *Mode, parent._Sessions)) {
   UdpDynMux->SetChannelNotification(parent);
 }
 
@@ -250,10 +251,7 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_return err;
   }
 
-  err = _RunningContext->Graph->AddEdge(_RunningContext->OsFanIn, _RunningContext->OsEndpoint->GetOutputSink());
-  if (!err) {
-    err = co_await _RunningContext->Graph->AttachEndpoint(_RunningContext->OsEndpoint, _RunningContext->OutboundRouter);
-  }
+  err = co_await _RunningContext->Graph->AttachEndpoint(_RunningContext->OsEndpoint, _RunningContext->OutboundRouter);
   if (err) {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach OS endpoint: " << err.message();
     co_await _RunningContext->Graph->RunOnControlFiber(
@@ -342,20 +340,8 @@ auto VpnClient::AttachLocalEndpoint(std::shared_ptr<DnsPacketEndpoint> endpoint)
       std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", endpoint->GetName()), *_ConnectionTracker,
                                        *_RunningContext->Mode, std::weak_ptr<VpnClientSession>{}, _RunningContext->OsFanIn);
 
-  auto errEdge = _RunningContext->Graph->AddEdge(_RunningContext->OutboundRouter, outputSink);
-  if (!errEdge) {
-    errEdge = _RunningContext->Graph->AddEdge(inboundNode, _RunningContext->OsFanIn);
-  }
-  if (errEdge) {
-    _RunningContext->Graph->RemoveEdge(_RunningContext->OutboundRouter, outputSink);
-    _RunningContext->Graph->RemoveEdge(inboundNode, _RunningContext->OsFanIn);
-    co_return errEdge;
-  }
-
   auto errAttach = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundNode);
   if (errAttach) {
-    _RunningContext->Graph->RemoveEdge(_RunningContext->OutboundRouter, outputSink);
-    _RunningContext->Graph->RemoveEdge(inboundNode, _RunningContext->OsFanIn);
     co_return errAttach;
   }
 
@@ -383,15 +369,6 @@ auto VpnClient::DetachLocalEndpoint(const std::shared_ptr<DnsPacketEndpoint>& en
 
   if (_RunningContext->Graph && entry.BranchNode) {
     co_await _RunningContext->Graph->DetachEndpoint(entry.BranchNode);
-  }
-  if (!_RunningContext.has_value()) {
-    co_return;
-  }
-  if (_RunningContext->Graph && entry.BranchNode) {
-    _RunningContext->Graph->RemoveEdge(_RunningContext->OutboundRouter, entry.BranchNode->GetOutputSink());
-  }
-  if (_RunningContext->Graph && entry.InboundNode) {
-    _RunningContext->Graph->RemoveEdge(entry.InboundNode, _RunningContext->OsFanIn);
   }
 }
 
@@ -496,30 +473,23 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
         auto branchNode =
             std::make_shared<EndpointNode>(data.Channel, std::format("SessionEndpoint[{}]", session->address));
 
-        std::shared_ptr<PipelineNode> outboundSink = branchNode->GetOutputSink();
+        auto branchOut = branchNode->GetOutputSink();
+        std::shared_ptr<PipelineNode> outboundSink = branchOut;
         std::shared_ptr<PipelineNode> inboundTarget =
             std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", session->address), *_ConnectionTracker,
                                              *_RunningContext->Mode, session, _RunningContext->OsFanIn);
 
         if (!_RunningContext->Filters.empty()) {
           outboundSink = std::make_shared<FilterNode>(std::format("FilterFwd[{}]", session->address),
-                                                      _RunningContext->Filters, false, outboundSink);
+                                                      _RunningContext->Filters, false, branchOut);
           inboundTarget = std::make_shared<FilterNode>(std::format("FilterRev[{}]", session->address),
                                                        _RunningContext->Filters, true, inboundTarget);
         }
 
-        auto err = _RunningContext->Graph->AddEdge(_RunningContext->OutboundRouter, outboundSink);
-        if (!err) {
-          err = _RunningContext->Graph->AddEdge(inboundTarget, _RunningContext->OsFanIn);
-        }
-        if (!err) {
-          err = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundTarget);
-        }
+        auto err = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundTarget);
         if (err) {
           BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach channel branch for " << data.Channel->GetName()
                                    << ": " << err.message();
-          _RunningContext->Graph->RemoveEdge(_RunningContext->OutboundRouter, outboundSink);
-          _RunningContext->Graph->RemoveEdge(inboundTarget, _RunningContext->OsFanIn);
           _Callbacks.OnEndpointStateChanged(session, TunnelState::Failed,
                                             "Failed to attach channel branch: " + err.message());
           co_return std::monostate{};
@@ -544,8 +514,6 @@ auto VpnClient::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
   co_await session->State.Action(Overload{
       [&](C<VpnClientSession::State::kRunning>, auto& data) -> Omni::Fiber::Coroutine<VpnClientSession::ActionStopped> {
         co_await _RunningContext->Graph->DetachEndpoint(data.BranchNode);
-        _RunningContext->Graph->RemoveEdge(_RunningContext->OutboundRouter, data.OutboundSink);
-        _RunningContext->Graph->RemoveEdge(data.InboundTarget, _RunningContext->OsFanIn);
         session->AccumulatedStats += data.BranchNode->GetTrafficStats();
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Starting, "");
         co_return VpnClientSession::ActionStopped{.Channel = data.Channel};
@@ -553,8 +521,6 @@ auto VpnClient::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
       [&](C<VpnClientSession::State::kStopping>,
           auto& data) -> Omni::Fiber::Coroutine<VpnClientSession::ActionStopped> {
         co_await _RunningContext->Graph->DetachEndpoint(data.BranchNode);
-        _RunningContext->Graph->RemoveEdge(_RunningContext->OutboundRouter, data.OutboundSink);
-        _RunningContext->Graph->RemoveEdge(data.InboundTarget, _RunningContext->OsFanIn);
         session->AccumulatedStats += data.BranchNode->GetTrafficStats();
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Stopped, "");
         co_return VpnClientSession::ActionStopped{.Channel = data.Channel};

@@ -12,74 +12,7 @@
 
 namespace gh {
 
-namespace {
-
-auto SameOwner(const std::weak_ptr<PipelineNode>& lhs, const std::weak_ptr<PipelineNode>& rhs) -> bool {
-  return !lhs.owner_before(rhs) && !rhs.owner_before(lhs);
-}
-
-} // namespace
-
 PipelineGraph::PipelineGraph(std::string name) : _Name(std::move(name)) {}
-
-auto PipelineGraph::CanReach(const WeakNode& start, const WeakNode& target) const -> bool {
-  if (start.expired() || target.expired()) {
-    return false;
-  }
-  if (SameOwner(start, target)) {
-    return true;
-  }
-
-  std::vector<WeakNode> stack;
-  WeakNodeSet visited;
-  stack.push_back(start);
-
-  while (!stack.empty()) {
-    auto current = std::move(stack.back());
-    stack.pop_back();
-    if (!visited.insert(current).second) {
-      continue;
-    }
-
-    auto iter = _Edges.find(current);
-    if (iter == _Edges.end()) {
-      continue;
-    }
-    for (const auto& dst : iter->second) {
-      if (dst.expired()) {
-        continue;
-      }
-      if (SameOwner(dst, target)) {
-        return true;
-      }
-      stack.push_back(dst);
-    }
-  }
-  return false;
-}
-
-auto PipelineGraph::AddEdge(const std::shared_ptr<PipelineNode>& src, const std::shared_ptr<PipelineNode>& dst)
-    -> ErrorCode {
-  if (!src || !dst) {
-    return std::make_error_code(std::errc::invalid_argument);
-  }
-  if (CanReach(dst, src)) {
-    BOOST_LOG_TRIVIAL(error) << std::format("{}: Rejecting edge {} -> {} (would create cycle)", _Name, src->GetName(),
-                                            dst->GetName());
-    return std::make_error_code(std::errc::invalid_argument);
-  }
-  _Edges[src].insert(dst);
-  return ErrorCode{};
-}
-
-void PipelineGraph::RemoveEdge(const std::shared_ptr<PipelineNode>& src, const std::shared_ptr<PipelineNode>& dst) {
-  if (auto iter = _Edges.find(src); iter != _Edges.end()) {
-    iter->second.erase(dst);
-    if (iter->second.empty()) {
-      _Edges.erase(iter);
-    }
-  }
-}
 
 auto PipelineGraph::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   BOOST_LOG_TRIVIAL(info) << std::format("{} started", _Name);
@@ -90,17 +23,15 @@ auto PipelineGraph::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   BOOST_LOG_TRIVIAL(info) << std::format("{} stopping ({} active workers)", _Name, _Workers.size());
 
   auto& current = co_await Omni::Fiber::GetCurrentOmniFiber();
-  for (auto& [worker, entry] : _Workers) {
+  for (const auto& entry : _Workers) {
     entry.Stop->Trigger();
   }
-  for (auto& [worker, entry] : _Workers) {
+  for (const auto& entry : _Workers) {
     if (entry.Fiber) {
       co_await current.Join(entry.Fiber);
-      entry.Fiber.reset();
     }
   }
   _Workers.clear();
-  _Edges.clear();
 
   BOOST_LOG_TRIVIAL(info) << std::format("{} stopped", _Name);
   co_return ErrorCode{};
@@ -118,13 +49,10 @@ auto PipelineGraph::SpawnWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> w
   auto& current = co_await Omni::Fiber::GetCurrentOmniFiber();
   auto stopPtr = std::make_unique<Cancel>();
   auto* rawStop = stopPtr.get();
-  auto [iter, inserted] =
-      _Workers.emplace(worker, WorkerEntry{.Worker = worker, .Fiber = nullptr, .Stop = std::move(stopPtr)});
-  auto& entry = iter->second;
-
-  entry.Fiber = current.Spawn(worker->GetWorkerName(), [worker, rawStop]() -> Omni::Fiber::Coroutine<void> {
+  auto fiber = current.Spawn(worker->GetWorkerName(), [worker, rawStop]() -> Omni::Fiber::Coroutine<void> {
     co_await worker->RunWorker(*rawStop);
   });
+  _Workers.emplace(WorkerEntry{.Worker = std::move(worker), .Fiber = std::move(fiber), .Stop = std::move(stopPtr)});
   co_return ErrorCode{};
 }
 
@@ -136,9 +64,9 @@ auto PipelineGraph::StopWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> wo
   }
 
   auto& current = co_await Omni::Fiber::GetCurrentOmniFiber();
-  auto stop = std::move(iter->second.Stop);
-  auto fiber = std::move(iter->second.Fiber);
-  _Workers.erase(iter);
+  auto node = _Workers.extract(iter);
+  auto stop = std::move(node.value().Stop);
+  auto fiber = std::move(node.value().Fiber);
 
   stop->Trigger();
   if (fiber) {
@@ -151,10 +79,9 @@ auto PipelineGraph::AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
   if (_State != State::kRunning) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
-  auto res = co_await RunInService(
-      [this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
-        co_return co_await SpawnWorkerOnControlFiber(worker);
-      });
+  auto res = co_await RunInService([this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
+    co_return co_await SpawnWorkerOnControlFiber(worker);
+  });
   if (!res.has_value()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
@@ -165,10 +92,9 @@ auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
   if (_State != State::kRunning) {
     co_return ErrorCode{};
   }
-  auto res = co_await RunInService(
-      [this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
-        co_return co_await StopWorkerOnControlFiber(worker);
-      });
+  auto res = co_await RunInService([this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
+    co_return co_await StopWorkerOnControlFiber(worker);
+  });
   if (!res.has_value()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
@@ -221,29 +147,49 @@ auto PipelineGraph::RunOnControlFiber(std::function<Omni::Fiber::Coroutine<Error
   if (!task) {
     co_return ErrorCode{};
   }
-  auto res = co_await RunInService([task = std::move(task)]() -> Omni::Fiber::Coroutine<ErrorCode> {
-    co_return co_await task();
-  });
+  auto res = co_await RunInService(
+      [task = std::move(task)]() -> Omni::Fiber::Coroutine<ErrorCode> { co_return co_await task(); });
   if (!res.has_value()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
   co_return res.value();
 }
 
-auto PipelineGraph::GetSnapshot() const -> GraphSnapshot {
-  GraphSnapshot snapshot;
-  snapshot.Workers.reserve(_Workers.size());
-  for (const auto& [worker, entry] : _Workers) {
-    snapshot.Workers.push_back(worker->GetWorkerName());
-  }
-  for (const auto& [srcWeak, dstSet] : _Edges) {
-    auto src = srcWeak.lock();
-    if (!src) {
-      continue;
+auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
+  Interface::GraphSnapshot snapshot;
+  std::set<std::pair<std::string, std::string>> seenEdges;
+  auto addEdge = [&](std::string from, std::string to) {
+    if (seenEdges.emplace(from, to).second) {
+      snapshot.Edges.push_back({.From = std::move(from), .To = std::move(to)});
     }
-    for (const auto& dstWeak : dstSet) {
-      if (auto dst = dstWeak.lock()) {
-        snapshot.Edges.push_back({.From = src->GetName(), .To = dst->GetName()});
+  };
+
+  std::vector<std::shared_ptr<PipelineNode>> queue;
+  std::set<std::weak_ptr<PipelineNode>, std::owner_less<std::weak_ptr<PipelineNode>>> visited;
+
+  snapshot.Workers.reserve(_Workers.size());
+  for (const auto& entry : _Workers) {
+    snapshot.Workers.push_back(entry.Worker->GetWorkerName());
+    if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
+      if (auto readTarget = epNode->GetReadTarget(); readTarget) {
+        addEdge(epNode->GetName(), readTarget->GetName());
+        if (visited.insert(readTarget).second) {
+          queue.push_back(std::move(readTarget));
+        }
+      }
+    }
+  }
+
+  for (std::size_t idx = 0; idx < queue.size(); ++idx) {
+    const auto& node = queue[idx];
+    auto fromName = node->GetName();
+    for (auto& next : node->GetDownstreamNodes()) {
+      if (!next) {
+        continue;
+      }
+      addEdge(fromName, next->GetName());
+      if (visited.insert(next).second) {
+        queue.push_back(std::move(next));
       }
     }
   }

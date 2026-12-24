@@ -64,6 +64,10 @@ public:
   // When Stopped or Starting (connecting/reconnecting), returns accumulated stats with RttMs == 0.
   virtual auto GetTrafficStats(VpnEndpoint endpoint) -> std::optional<VpnTrafficStats> = 0;
 
+  // Returns a snapshot of the active VPN client's PipelineGraph (workers and edges),
+  // or std::nullopt if the VPN pipeline is not running.
+  virtual auto GetPipelineGraph() -> std::optional<GraphSnapshot> = 0;
+
   // Logging Interface
   virtual void SetLogLevel(LogLevel level) = 0;
 };

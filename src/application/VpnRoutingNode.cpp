@@ -11,8 +11,27 @@
 
 namespace gh {
 
-VpnOutboundNode::VpnOutboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode)
-    : _Name(std::move(name)), _ConnectionTracker(tracker), _RoutingMode(routingMode) {}
+VpnOutboundNode::VpnOutboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode,
+                                 const std::set<std::shared_ptr<VpnClientSession>, std::owner_less<>>& sessions)
+    : _Name(std::move(name)), _ConnectionTracker(tracker), _RoutingMode(routingMode), _Sessions(sessions) {}
+
+auto VpnOutboundNode::GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> {
+  std::vector<std::shared_ptr<PipelineNode>> result;
+  result.reserve(_LocalBranches.size() + _Sessions.size());
+  for (const auto& [weakEp, sink] : _LocalBranches) {
+    if (sink) {
+      result.push_back(sink);
+    }
+  }
+  for (const auto& session : _Sessions) {
+    if (session && session->State.IsState<VpnClientSession::State::kRunning>()) {
+      if (auto sink = session->State.GetData<VpnClientSession::State::kRunning>().OutboundSink; sink) {
+        result.push_back(std::move(sink));
+      }
+    }
+  }
+  return result;
+}
 
 void VpnOutboundNode::RegisterLocalBranch(const std::weak_ptr<DnsPacketEndpoint>& endpoint,
                                           std::shared_ptr<PipelineNode> sink) {

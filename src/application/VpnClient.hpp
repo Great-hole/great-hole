@@ -115,6 +115,12 @@ public:
   [[nodiscard]] auto Resolve(const ConnectionTracker::ConnectionKey& key) const
       -> std::optional<Interface::RoutingAction> override;
   [[nodiscard]] auto GetConnections() const -> std::vector<Interface::TrackedConnectionInfo>;
+  [[nodiscard]] auto GetPipelineGraph() const -> std::optional<Interface::GraphSnapshot> {
+    if (_RunningContext.has_value() && _RunningContext->Graph) {
+      return _RunningContext->Graph->GetSnapshot();
+    }
+    return std::nullopt;
+  }
 
   static auto GetTrafficStats(const std::weak_ptr<VpnClientSession>& weak) -> std::optional<Interface::VpnTrafficStats>;
 

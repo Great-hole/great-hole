@@ -50,6 +50,7 @@ public:
 
   [[nodiscard]] virtual auto GetName() const -> std::string = 0;
   virtual auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> = 0;
+  [[nodiscard]] virtual auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> { return {}; }
 };
 
 class GraphWorkerNode {
@@ -68,6 +69,12 @@ public:
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
   [[nodiscard]] auto GetNext() const -> std::shared_ptr<PipelineNode> { return _Next; }
+  [[nodiscard]] auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> override {
+    if (_Next) {
+      return {_Next};
+    }
+    return {};
+  }
 
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
     for (std::size_t idx = 0; idx < _Filters.size(); ++idx) {
@@ -108,6 +115,12 @@ public:
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
   [[nodiscard]] auto GetNext() const -> std::shared_ptr<PipelineNode> { return _Next; }
+  [[nodiscard]] auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> override {
+    if (_Next) {
+      return {_Next};
+    }
+    return {};
+  }
 
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
     if (_Observer) {

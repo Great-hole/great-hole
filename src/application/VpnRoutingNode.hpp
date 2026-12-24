@@ -2,7 +2,9 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "Cancel.hpp"
 #include "ConnectionTracker.hpp"
@@ -23,7 +25,8 @@ class VpnClientSession;
 // Performs zero control-plane calls on the datapath.
 class VpnOutboundNode final : public PipelineNode {
 public:
-  VpnOutboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode);
+  VpnOutboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode,
+                  const std::set<std::shared_ptr<VpnClientSession>, std::owner_less<>>& sessions);
   ~VpnOutboundNode() override = default;
 
   VpnOutboundNode(const VpnOutboundNode&) = delete;
@@ -32,6 +35,7 @@ public:
   auto operator=(VpnOutboundNode&&) -> VpnOutboundNode& = delete;
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> override;
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   // Control-plane local endpoint registry (lock-free read on single-threaded executor).
@@ -46,6 +50,7 @@ private:
   std::string _Name;
   ConnectionTracker& _ConnectionTracker;
   RoutingMode& _RoutingMode;
+  const std::set<std::shared_ptr<VpnClientSession>, std::owner_less<>>& _Sessions;
   std::map<std::weak_ptr<DnsPacketEndpoint>, std::shared_ptr<PipelineNode>,
            std::owner_less<std::weak_ptr<DnsPacketEndpoint>>>
       _LocalBranches;
@@ -64,6 +69,12 @@ public:
   auto operator=(VpnInboundNode&&) -> VpnInboundNode& = delete;
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> override {
+    if (_Next) {
+      return {_Next};
+    }
+    return {};
+  }
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:

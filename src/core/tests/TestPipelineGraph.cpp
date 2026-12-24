@@ -215,9 +215,6 @@ TEST(PipelineGraphTest, TwoEndpointPassThroughAndFilterOrderAndStats) {
     auto filterFwd = std::make_shared<FilterNode>("fwd", filters, false, node2->GetOutputSink());
     auto filterRev = std::make_shared<FilterNode>("rev", filters, true, node1->GetOutputSink());
 
-    EXPECT_FALSE(graph->AddEdge(filterFwd, node2->GetOutputSink()));
-    EXPECT_FALSE(graph->AddEdge(filterRev, node1->GetOutputSink()));
-
     EXPECT_FALSE(co_await graph->AttachEndpoint(node1, filterFwd));
     EXPECT_FALSE(co_await graph->AttachEndpoint(node2, filterRev));
 
@@ -347,25 +344,6 @@ TEST(PipelineGraphTest, FanOutClonesToSecondariesAndIsolatesErrors) {
   io.restart();
   io.run();
   EXPECT_TRUE(passed);
-}
-
-TEST(PipelineGraphTest, RejectsCyclicEdges) {
-  auto graph = std::make_shared<PipelineGraph>("CycleTest");
-  auto a = std::make_shared<RecordingSink>("A");
-  auto b = std::make_shared<RecordingSink>("B");
-  auto c = std::make_shared<RecordingSink>("C");
-
-  EXPECT_FALSE(graph->AddEdge(a, b));
-  EXPECT_FALSE(graph->AddEdge(b, c));
-  // Self-loop and indirect cycle must be rejected.
-  EXPECT_TRUE(graph->AddEdge(a, a));
-  EXPECT_TRUE(graph->AddEdge(c, a));
-
-  auto snap = graph->GetSnapshot();
-  EXPECT_EQ(snap.Edges.size(), 2U);
-
-  graph->RemoveEdge(b, c);
-  EXPECT_FALSE(graph->AddEdge(c, a));
 }
 
 TEST(PipelineGraphTest, ReplaceEndpointHotSwapsAndEofIsolatesBranch) {

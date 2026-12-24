@@ -65,6 +65,7 @@ namespace gh::Interface {
   - `TunnelState::Running`: Channel is established and active. Returns accumulated + current pipeline stats and live `RttMs`.
   - `TunnelState::Stopping`: `StopEndpoint` is in progress. Returns accumulated (+ current pipeline if previously running) stats and live `RttMs` (or `0` if interrupted while starting).
   - `TunnelState::Failed`: Only emitted as an event via `DataPlaneCallbacks::OnEndpointStateChanged` on startup/channel errors; it is not returned as a steady state by `GetTrafficStats`.
+- **`GetPipelineGraph() -> std::optional<GraphSnapshot>`**: Returns a snapshot of the active VPN client's `PipelineGraph` (`std::vector<std::string> Workers` and `std::vector<GraphEdgeSnapshot> Edges` with `From` / `To` node names), or `std::nullopt` if the engine or VPN pipeline is not running.
 
 ### Logging
 

@@ -52,6 +52,7 @@ public:
   void StartEndpoint(VpnEndpoint endpoint) override;
   void StopEndpoint(VpnEndpoint endpoint) override;
   auto GetTrafficStats(VpnEndpoint endpoint) -> std::optional<VpnTrafficStats> override;
+  auto GetPipelineGraph() -> std::optional<GraphSnapshot> override;
 
   void SetLogLevel(LogLevel level) override;
 
@@ -282,6 +283,20 @@ auto PlatformImpl::GetTrafficStats(VpnEndpoint endpoint) -> std::optional<VpnTra
       co_return;
     }
     promise.set_value(gh::VpnClient::GetTrafficStats(endpoint));
+    co_return;
+  });
+  return future.get();
+}
+
+auto PlatformImpl::GetPipelineGraph() -> std::optional<GraphSnapshot> {
+  std::promise<std::optional<GraphSnapshot>> promise;
+  auto future = promise.get_future();
+  _TaskQueue.Push([&promise](auto& context) -> Omni::Fiber::Coroutine<void> {
+    if (!context.Client) {
+      promise.set_value(std::nullopt);
+      co_return;
+    }
+    promise.set_value(context.Client->GetPipelineGraph());
     co_return;
   });
   return future.get();

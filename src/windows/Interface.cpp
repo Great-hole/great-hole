@@ -52,6 +52,7 @@ public:
   void StartEndpoint(VpnEndpoint endpoint) override;
   void StopEndpoint(VpnEndpoint endpoint) override;
   auto GetTrafficStats(VpnEndpoint endpoint) -> std::optional<VpnTrafficStats> override;
+  auto GetPipelineGraph() -> std::optional<GraphSnapshot> override;
 
   // PlatformInterfaceWin32
   auto StartVpnWinDivert(std::span<IpAddress> addresses, std::span<uint8_t> encryptionKey,
@@ -345,6 +346,20 @@ auto PlatformImpl::GetTrafficStats(VpnEndpoint endpoint) -> std::optional<VpnTra
   auto future = promise.get_future();
   _TaskQueue.Push([&promise, endpoint](auto& context) -> Omni::Fiber::Coroutine<void> {
     promise.set_value(context.Client->GetTrafficStats(endpoint));
+    co_return;
+  });
+  return future.get();
+}
+
+auto PlatformImpl::GetPipelineGraph() -> std::optional<GraphSnapshot> {
+  std::promise<std::optional<GraphSnapshot>> promise;
+  auto future = promise.get_future();
+  _TaskQueue.Push([&promise](auto& context) -> Omni::Fiber::Coroutine<void> {
+    if (!context.Client) {
+      promise.set_value(std::nullopt);
+      co_return;
+    }
+    promise.set_value(context.Client->GetPipelineGraph());
     co_return;
   });
   return future.get();

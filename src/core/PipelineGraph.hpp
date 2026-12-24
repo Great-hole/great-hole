@@ -1,11 +1,9 @@
 #pragma once
 
 #include <functional>
-#include <map>
 #include <memory>
 #include <set>
 #include <string>
-#include <vector>
 
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
@@ -13,20 +11,11 @@
 #include "EndpointNode.hpp"
 #include "ErrorCode.hpp"
 #include "Fiber.hpp"
+#include "InterfaceCommonTypes.hpp"
 #include "PipelineNode.hpp"
 #include "RpcServiceBase.hpp"
 
 namespace gh {
-
-struct GraphEdgeSnapshot {
-  std::string From;
-  std::string To;
-};
-
-struct GraphSnapshot {
-  std::vector<std::string> Workers;
-  std::vector<GraphEdgeSnapshot> Edges;
-};
 
 // Control-plane owner for directed DAG pipeline topologies.
 // All worker fibers are spawned and joined exclusively on PipelineGraph's own worker fiber,
@@ -43,10 +32,6 @@ public:
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
 
-  // Topology edge management with O(V + E) DFS cycle detection.
-  auto AddEdge(const std::shared_ptr<PipelineNode>& src, const std::shared_ptr<PipelineNode>& dst) -> ErrorCode;
-  void RemoveEdge(const std::shared_ptr<PipelineNode>& src, const std::shared_ptr<PipelineNode>& dst);
-
   // Control-plane worker & endpoint lifecycle (safe to call from any fiber while running).
   auto AttachEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<PipelineNode> readTarget)
       -> Omni::Fiber::Coroutine<ErrorCode>;
@@ -61,29 +46,36 @@ public:
   auto AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
 
-  [[nodiscard]] auto GetSnapshot() const -> GraphSnapshot;
+  [[nodiscard]] auto GetSnapshot() const -> Interface::GraphSnapshot;
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
-  using WeakNode = std::weak_ptr<PipelineNode>;
-  using WeakNodeSet = std::set<WeakNode, std::owner_less<WeakNode>>;
-
   struct WorkerEntry {
     std::shared_ptr<GraphWorkerNode> Worker;
     std::shared_ptr<Omni::Fiber::Fiber> Fiber;
     std::unique_ptr<Cancel> Stop;
   };
 
-  [[nodiscard]] auto CanReach(const WeakNode& start, const WeakNode& target) const -> bool;
+  struct WorkerEntryLess {
+    using is_transparent = void;
+
+    auto operator()(const WorkerEntry& lhs, const WorkerEntry& rhs) const -> bool { return lhs.Worker < rhs.Worker; }
+    auto operator()(const WorkerEntry& lhs, const std::shared_ptr<GraphWorkerNode>& rhs) const -> bool {
+      return lhs.Worker < rhs;
+    }
+    auto operator()(const std::shared_ptr<GraphWorkerNode>& lhs, const WorkerEntry& rhs) const -> bool {
+      return lhs < rhs.Worker;
+    }
+  };
+
   auto SpawnWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto StopWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
 
   std::string _Name;
-  std::map<std::shared_ptr<GraphWorkerNode>, WorkerEntry> _Workers;
-  std::map<WeakNode, WeakNodeSet, std::owner_less<WeakNode>> _Edges;
+  std::set<WorkerEntry, WorkerEntryLess> _Workers;
 };
 
 } // namespace gh

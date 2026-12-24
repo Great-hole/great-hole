@@ -166,5 +166,15 @@ struct TrackedConnectionInfo {
   std::string Mark;
 };
 
+struct GraphEdgeSnapshot {
+  std::string From;
+  std::string To;
+};
+
+struct GraphSnapshot {
+  std::vector<std::string> Workers;
+  std::vector<GraphEdgeSnapshot> Edges;
+};
+
 } // namespace Interface
 } // namespace gh

@@ -29,6 +29,12 @@ public:
   auto operator=(FanInNode&&) -> FanInNode& = delete;
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> override {
+    if (_Output) {
+      return {_Output};
+    }
+    return {};
+  }
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   void SetOutput(std::shared_ptr<PipelineNode> output) { _Output = std::move(output); }
@@ -61,6 +67,9 @@ public:
   auto AddTarget(std::shared_ptr<PipelineNode> target, bool isPrimary = false) -> PortId;
   void RemoveTarget(PortId portId);
   [[nodiscard]] auto GetTargets() const -> std::vector<std::shared_ptr<PipelineNode>>;
+  [[nodiscard]] auto GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> override {
+    return GetTargets();
+  }
 
 private:
   struct TargetEntry {
