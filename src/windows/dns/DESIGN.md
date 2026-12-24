@@ -20,6 +20,7 @@ This document describes the internal architecture and design decisions of `gh::w
 1. **`DoStart()`**:
    - Validates `ForwarderConfig.Listeners`: allows 0 entries (injects `DnsEndpointListenerConfiguration{}`) or 1 `DnsEndpointListenerConfiguration{}`; rejects any other configuration with `std::errc::invalid_argument`.
    - Constructs and starts `gh::dns::DnsForwarder` (passing `_VpnSplitRule` so upstream bound local ports are routed properly).
+   - Exposes `GetEndpointListener()` so `RoutingModeWinDivert::GetLocalEndpoints()` lets `VpnClient::DoStart()` attach the DNS branch eagerly on the control plane.
    - Registers `*this` as a `SplitRule::Callback` on `_DnsCacheSplitRule`.
    - Calls `DnsCacheServiceMonitor::TryFlushWindowsDnsCache(_Executor)` asynchronously off the event loop to evict stale OS DNS cache entries.
 2. **`DoWork()`**:

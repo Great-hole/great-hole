@@ -41,6 +41,14 @@ public:
   auto Start() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Stop() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto CreateEndpoint(boost::asio::any_io_executor executor) -> std::shared_ptr<Endpoint> override;
+  [[nodiscard]] auto GetLocalEndpoints() const -> std::vector<std::shared_ptr<DnsPacketEndpoint>> override {
+    if (_DnsBridge) {
+      if (auto listener = _DnsBridge->GetEndpointListener()) {
+        return {std::move(listener)};
+      }
+    }
+    return {};
+  }
 
   [[nodiscard]] auto GetDnsForwarderConfiguration() const -> Interface::DnsForwarderConfiguration;
   auto UpdateDnsForwarderConfiguration(const Interface::WinDivertDnsConfiguration& dnsConfig)

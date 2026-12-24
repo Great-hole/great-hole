@@ -51,6 +51,15 @@ graph LR
 - **Thread-Safety**: Endpoints execute reading and writing concurrently using dedicated reader/writer fibers. Zero-copy transfer is preferred via `std::span<uint8_t>`.
 - **Lifecycles**: `Pipeline::Start` spawns read/write loops running in `omni-fiber` fibers. Stopping the pipeline cancels pending IO operations gracefully.
 
+### 2.1 Directed DAG Graph Pipeline (`PipelineGraph`, `PipelineNode`, `EndpointNode`, `FanInNode`, `FanOutNode`)
+
+- **Control-Plane Ownership**: `PipelineGraph` inherits from `RpcServiceBase` so RPC shutdown (`CloseRpc()`) precedes worker join during `Stop()` and unstarted graphs destroy cleanly. All `GraphWorkerNode` fibers (`EndpointNode` reader loops) are spawned and joined exclusively on `PipelineGraph`'s control fiber to satisfy OmniFiber's parent-child join rule.
+- **DAG Cycle Detection**: `PipelineGraph::AddEdge(src, dst)` stores weak references (`std::weak_ptr<PipelineNode>`) in an adjacency map so edge tracking never leaks detached nodes, runs a DFS reachability check from `dst` to `src`, and rejects cycles with `std::errc::invalid_argument`.
+- **Minimal Virtual Interface**: `PipelineNode` exposes only `GetName()` and `Push(Packet&, Cancel&)`; `GraphWorkerNode` exposes `GetWorkerName()` and `RunWorker(Cancel& stop)`. Concrete node classes (`EndpointNode`, `FanInNode`, `FanOutNode`, `FilterNode`, `TapNode`) handle their own control-plane APIs.
+- **Pure `EndpointNode`**: Contains no internal mutex or queue. `GetOutputSink()` caches a `std::weak_ptr<OutputSink>` (avoiding an `EndpointNode` ↔ `OutputSink` reference cycle). `RunWorker(Cancel& stop)` passes `stop` directly into `Endpoint::Read` / `PipelineNode::Push`, holds an RAII `PipielineUsageCounter` guard, skips non-critical read errors, updates `TrafficStats`, and invokes `OnEof` on `kEndOfStream`.
+- **`FanInNode` (`Direct` mode)**: Moves write serialization out of `EndpointNode` using a selectable `Omni::Fiber::Mutex` paired with `Omni::Fiber::Select` and `cancel.GetFiberCancelEvent()`. Exposes `Drain()` to wait for any in-flight downstream `Push()` to finish before stopping a replaced endpoint.
+- **`FanOutNode` (Broadcast / Tee)**: Snapshots targets before iterating, clones packets (including `Packet::_Mark`) to `N-1` secondary targets, passes the original packet to the primary target, and optionally isolates secondary errors.
+
 ---
 
 ## 3. Dynamic UDP Multiplexing (`EndpointUdpDynMux`)

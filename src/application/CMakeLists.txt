@@ -15,6 +15,7 @@ foreach(suffix "" "-asan")
     RoutingModeTun.cpp
     UdpPacketCodec.cpp
     VpnClient.cpp
+    VpnRoutingNode.cpp
   )
 
   if(NOT WIN32)

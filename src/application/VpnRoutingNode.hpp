@@ -1,0 +1,77 @@
+#pragma once
+
+#include <map>
+#include <memory>
+#include <string>
+
+#include "Cancel.hpp"
+#include "ConnectionTracker.hpp"
+#include "Coroutine.hpp"
+#include "DnsPacketEndpoint.hpp"
+#include "ErrorCode.hpp"
+#include "Packet.hpp"
+#include "PipelineNode.hpp"
+#include "RoutingMode.hpp"
+
+namespace gh {
+
+class VpnClientSession;
+
+// Selective fan-out (1 -> 1 of N) outbound router for VpnClient.
+// Evaluates ConnectionTracker + RoutingMode and forwards zero-copy inline to the
+// target VPN session branch or a pre-registered DnsPacketEndpoint branch.
+// Performs zero control-plane calls on the datapath.
+class VpnOutboundNode final : public PipelineNode {
+public:
+  VpnOutboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode);
+  ~VpnOutboundNode() override = default;
+
+  VpnOutboundNode(const VpnOutboundNode&) = delete;
+  auto operator=(const VpnOutboundNode&) -> VpnOutboundNode& = delete;
+  VpnOutboundNode(VpnOutboundNode&&) = delete;
+  auto operator=(VpnOutboundNode&&) -> VpnOutboundNode& = delete;
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+
+  // Control-plane local endpoint registry (lock-free read on single-threaded executor).
+  void RegisterLocalBranch(const std::weak_ptr<DnsPacketEndpoint>& endpoint, std::shared_ptr<PipelineNode> sink);
+  void UnregisterLocalBranch(const std::weak_ptr<DnsPacketEndpoint>& endpoint);
+  void ClearLocalBranches();
+
+private:
+  auto RouteByMark(Packet& packet, Cancel& cancel, const std::shared_ptr<ConnectionMark>& resolvedMark)
+      -> Omni::Fiber::Coroutine<ErrorCode>;
+
+  std::string _Name;
+  ConnectionTracker& _ConnectionTracker;
+  RoutingMode& _RoutingMode;
+  std::map<std::weak_ptr<DnsPacketEndpoint>, std::shared_ptr<PipelineNode>,
+           std::owner_less<std::weak_ptr<DnsPacketEndpoint>>>
+      _LocalBranches;
+};
+
+// Per-branch inbound conntrack & reverse-NAT node feeding a FanInNode input port.
+class VpnInboundNode final : public PipelineNode {
+public:
+  VpnInboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode,
+                 std::weak_ptr<VpnClientSession> session, std::shared_ptr<PipelineNode> next);
+  ~VpnInboundNode() override = default;
+
+  VpnInboundNode(const VpnInboundNode&) = delete;
+  auto operator=(const VpnInboundNode&) -> VpnInboundNode& = delete;
+  VpnInboundNode(VpnInboundNode&&) = delete;
+  auto operator=(VpnInboundNode&&) -> VpnInboundNode& = delete;
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+
+private:
+  std::string _Name;
+  ConnectionTracker& _ConnectionTracker;
+  RoutingMode& _RoutingMode;
+  std::weak_ptr<VpnClientSession> _Session;
+  std::shared_ptr<PipelineNode> _Next;
+};
+
+} // namespace gh

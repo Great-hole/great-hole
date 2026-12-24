@@ -176,18 +176,26 @@ Sessions are represented by `VpnClientSession`, which manages its state via an e
 | `kNone` (not started / stopped) | `Stopped` | `AccumulatedStats` | `0` |
 | `kStarting` (connecting / reconnecting / peer unreachable) | `Starting` | `AccumulatedStats` | `0` |
 | `kStartInterrupted` (stopping before established) | `Stopping` | `AccumulatedStats` | `0` |
-| `kRunning` (channel established) | `Running` | `AccumulatedStats + SessionPipeline->GetTrafficStats()` | `Channel->GetRoundTripTime().count()` |
-| `kStopping` (stopping active channel) | `Stopping` | `AccumulatedStats + SessionPipeline->GetTrafficStats()` | `Channel->GetRoundTripTime().count()` |
+| `kRunning` (channel established) | `Running` | `AccumulatedStats + BranchNode->GetTrafficStats()` | `Channel->GetRoundTripTime().count()` |
+| `kStopping` (stopping active channel) | `Stopping` | `AccumulatedStats + BranchNode->GetTrafficStats()` | `Channel->GetRoundTripTime().count()` |
 
-### Input & Output Packet Routing (`TunSideEndpoint`)
+### Input & Output Packet Routing (`PipelineGraph`, `VpnOutboundNode`, `VpnInboundNode`)
 
-- **Output Path (`TunSideEndpoint::Write`)**: Looks up outgoing packets in `ConnectionTracker::LookupAndUpdate<ConnectionDirectionOutput>` using a stack-allocated `RoutingMode::OutputSelector(_RoutingMode)`. On failure or drop, the packet is dropped; on success, it is routed via the returned `Mark`:
-  - `Mark::RouteVia{session}`: Pushes packet to the session's `ChannelSideEndpoint`.
-  - `Mark::DnsForward{listener}` (`std::weak_ptr<DnsPacketEndpoint>`): Lazily creates a `ChannelSideEndpoint` + filterless `Pipeline` (`ChannelSideEndpoint` ↔ `listener`) owned in `VpnClient::RunningContext::DnsPipelines` (started on `VpnClient`'s fiber via `ChannelCall` and torn down in `DoGracefulStop()`), and forwards the query via `channelSide->PushOutgoing()`. `Mark::Validate()` checks `!listener.expired()`.
+`VpnClient` runs a single directed acyclic `PipelineGraph` per active `RunningContext` (no `TunSideEndpoint`, `ChannelSideEndpoint`, or nested `Omni::Fiber::Pipe` hops):
+
+- **Outbound Path (`OsEndpoint → VpnOutboundNode → [FilterNode] → BranchEndpoint`)**:
+  - `VpnOutboundNode` evaluates `packet.HasMark()` or `ConnectionTracker::LookupAndUpdate<ConnectionDirectionOutput>` using a stack-allocated `RoutingMode::OutputSelector`.
+  - `Mark::RouteVia{session}`: Snapshots `session->State.GetData<kRunning>().OutboundSink` **without holding `State.Action` across `co_await`** and pushes inline to the branch (through `FilterNode` if filters are configured). Per-branch write errors and `kEndOfStream` are isolated so one closing session never terminates the shared `OsEndpoint` reader fiber.
+  - `Mark::DnsForward{listener}`: Performs a lock-free `map::find(listener)` against pre-registered `_LocalBranches` (zero lazy creation, zero control-plane `RemoteCall` from the datapath). Drops the packet if not attached.
   - `Mark::Discard` / `Mark::Bypass`: Dropped or bypassed as appropriate.
-- **Input Path (`TunSideEndpoint::Read`)**: Loops on `_Pipe` and looks up packets received from a VPN session via `ConnectionTracker::LookupAndUpdate<ConnectionDirectionInput>` using a stack-allocated `RoutingMode::InputSelector(_RoutingMode, session)`:
-  - If `LookupAndUpdate` returns an error (including `kPacketDropped` when `SelectInput` returns `std::nullopt`) or a `Mark::Discard`, the packet is **dropped** and `Read` loops to await the next packet without forwarding it to the TUN/WinDivert endpoint.
-  - Otherwise, the packet (reverse-SNATed if matched against a `ConnectionNatEntry`) is delivered to the TUN/WinDivert endpoint.
+- **Inbound Path (`BranchEndpoint → [FilterNode rev] → VpnInboundNode → OsFanIn → OsEndpoint`)**:
+  - Each attached session or local DNS branch owns a `VpnInboundNode` feeding `OsFanIn` (`Direct` mode `FanInNode`) before `OsEndpoint->GetOutputSink()`.
+  - `VpnInboundNode` runs `ConnectionTracker::LookupAndUpdate<ConnectionDirectionInput>` using `RoutingMode::InputSelector` (applying reverse-SNAT / FullNAT in-place), drops errors (`kPacketDropped`) and `Mark::Discard`, and forwards inline into `OsFanIn`.
+- **Control-Plane Lifecycle**:
+  - `VpnClient::DoStart()` attaches `OsEndpoint` and every endpoint returned by `RoutingMode::GetLocalEndpoints()`.
+  - `AttachLocalEndpoint()` / `DetachLocalEndpoint()` manage local `DnsPacketEndpoint` branches strictly on the control plane.
+  - `OnChannelEstablished()` / `OnChannelClosed()` attach/detach session branches via `PipelineGraph` and accumulate `BranchNode->GetTrafficStats()`.
+  - `MigrateTun()` starts `newTun`, hot-swaps it via `Graph->ReplaceEndpoint(OsEndpoint, newTun)`, drains any in-flight `oldTun->Write()` via `OsFanIn->Drain()`, and stops `oldTun`.
 
 ---
 

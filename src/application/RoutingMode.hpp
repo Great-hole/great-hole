@@ -17,6 +17,7 @@
 
 namespace gh {
 
+class DnsPacketEndpoint;
 class VpnClientSession;
 
 class RoutingMode {
@@ -42,6 +43,10 @@ public:
 
   virtual auto CreateFilters(std::vector<char> encryptionKey) -> std::vector<std::shared_ptr<Filter>> {
     return {std::make_shared<FilterXor>(std::move(encryptionKey))};
+  }
+
+  [[nodiscard]] virtual auto GetLocalEndpoints() const -> std::vector<std::shared_ptr<DnsPacketEndpoint>> {
+    return {};
   }
 
   virtual auto SelectOutput(const ConnectionTracker::ConnectionKey& key)

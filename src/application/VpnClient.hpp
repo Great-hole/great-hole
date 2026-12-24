@@ -18,26 +18,27 @@
 #include "Coroutine.hpp"
 #include "DnsPacketEndpoint.hpp"
 #include "Endpoint.hpp"
+#include "EndpointNode.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
 #include "Filter.hpp"
 #include "InterfaceCommonTypes.hpp"
 #include "Packet.hpp"
-#include "Pipeline.hpp"
+#include "PipelineGraph.hpp"
+#include "PipelineNode.hpp"
+#include "PipelineRoutingNodes.hpp"
 #include "RoutingMode.hpp"
-#include "RpcServiceBase.hpp"
-#include "StateMachine.hpp"
+#include "ServiceBase.hpp"
 #include "SplitRule.hpp"
+#include "StateMachine.hpp"
+#include "VpnRoutingNode.hpp"
 
 namespace gh {
 
 class VpnClientSession;
 
-class VpnClient : public RpcServiceBase, public UdpDynMux::ChannelNotification, public SplitRule::Callback {
+class VpnClient : public ServiceBase, public UdpDynMux::ChannelNotification, public SplitRule::Callback {
 public:
-  class TunSideEndpoint;
-  class ChannelSideEndpoint;
-
   class Mark : public ConnectionMark, public PacketMark {
   public:
     struct ToBeSelected {};
@@ -101,6 +102,10 @@ public:
   auto Stop() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto MigrateTun() -> Omni::Fiber::Coroutine<ErrorCode>;
 
+  // Explicit control-plane registration for local service endpoints (e.g., DnsEndpointListener).
+  auto AttachLocalEndpoint(std::shared_ptr<DnsPacketEndpoint> endpoint) -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto DetachLocalEndpoint(const std::shared_ptr<DnsPacketEndpoint>& endpoint) -> Omni::Fiber::Coroutine<void>;
+
   auto AddEndpoint(const UdpDynMux::PskType& psk, const std::string& address) -> std::weak_ptr<VpnClientSession>;
   void RemoveEndpoint(const std::weak_ptr<VpnClientSession>& weak);
 
@@ -118,13 +123,15 @@ public:
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto DoWork() -> Omni::Fiber::Coroutine<void> override;
   auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
   struct RunningContext {
-    struct DnsPipelineEntry {
-      std::shared_ptr<ChannelSideEndpoint> ChannelSide;
-      std::shared_ptr<Pipeline> DnsPipeline;
+    struct LocalBranchEntry {
+      std::shared_ptr<DnsPacketEndpoint> Endpoint;
+      std::shared_ptr<EndpointNode> BranchNode;
+      std::shared_ptr<PipelineNode> InboundNode;
     };
 
     RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode, std::shared_ptr<Endpoint> tun,
@@ -136,14 +143,14 @@ private:
     std::shared_ptr<gh::UdpDynMux> UdpDynMux;
     std::vector<std::shared_ptr<Filter>> Filters;
     std::weak_ptr<gh::SplitRule> VpnSplitRule;
-    std::shared_ptr<TunSideEndpoint> TunSide;
-    std::shared_ptr<Pipeline> TunPipeline;
-    std::map<std::weak_ptr<DnsPacketEndpoint>, DnsPipelineEntry, std::owner_less<std::weak_ptr<DnsPacketEndpoint>>>
-        DnsPipelines;
-  };
 
-  auto GetOrCreateDnsChannelSide(const std::shared_ptr<DnsPacketEndpoint>& listener)
-      -> Omni::Fiber::Coroutine<std::shared_ptr<ChannelSideEndpoint>>;
+    std::shared_ptr<PipelineGraph> Graph;
+    std::shared_ptr<EndpointNode> OsEndpoint;
+    std::shared_ptr<FanInNode> OsFanIn;
+    std::shared_ptr<VpnOutboundNode> OutboundRouter;
+    std::map<std::weak_ptr<DnsPacketEndpoint>, LocalBranchEntry, std::owner_less<std::weak_ptr<DnsPacketEndpoint>>>
+        LocalBranches;
+  };
 
   boost::asio::any_io_executor _Executor;
   Interface::DataPlaneCallbacks& _Callbacks;
@@ -187,13 +194,15 @@ public:
   struct ActionClosed {};
   struct ActionStarted {
     std::shared_ptr<UdpDynMux::Channel> Channel;
-    std::shared_ptr<VpnClient::ChannelSideEndpoint> ChannelSide;
-    std::shared_ptr<Pipeline> SessionPipeline;
+    std::shared_ptr<EndpointNode> BranchNode;
+    std::shared_ptr<PipelineNode> OutboundSink;
+    std::shared_ptr<PipelineNode> InboundTarget;
   };
   struct ActionStop {
     std::shared_ptr<UdpDynMux::Channel> Channel;
-    std::shared_ptr<VpnClient::ChannelSideEndpoint> ChannelSide;
-    std::shared_ptr<Pipeline> SessionPipeline;
+    std::shared_ptr<EndpointNode> BranchNode;
+    std::shared_ptr<PipelineNode> OutboundSink;
+    std::shared_ptr<PipelineNode> InboundTarget;
   };
   struct ActionStopped {
     std::shared_ptr<UdpDynMux::Channel> Channel;
@@ -216,20 +225,22 @@ public:
   };
   struct StateRunningData {
     explicit StateRunningData(ActionStarted action)
-        : Channel(std::move(action.Channel)), ChannelSide(std::move(action.ChannelSide)),
-          SessionPipeline(std::move(action.SessionPipeline)) {}
+        : Channel(std::move(action.Channel)), BranchNode(std::move(action.BranchNode)),
+          OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)) {}
     std::shared_ptr<UdpDynMux::Channel> Channel;
-    std::shared_ptr<VpnClient::ChannelSideEndpoint> ChannelSide;
-    std::shared_ptr<Pipeline> SessionPipeline;
+    std::shared_ptr<EndpointNode> BranchNode;
+    std::shared_ptr<PipelineNode> OutboundSink;
+    std::shared_ptr<PipelineNode> InboundTarget;
   };
   struct StateStoppingData {
     explicit StateStoppingData(ActionStop action)
-        : Channel(std::move(action.Channel)), ChannelSide(std::move(action.ChannelSide)),
-          SessionPipeline(std::move(action.SessionPipeline)) {}
+        : Channel(std::move(action.Channel)), BranchNode(std::move(action.BranchNode)),
+          OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)) {}
 
     std::shared_ptr<UdpDynMux::Channel> Channel;
-    std::shared_ptr<VpnClient::ChannelSideEndpoint> ChannelSide;
-    std::shared_ptr<Pipeline> SessionPipeline;
+    std::shared_ptr<EndpointNode> BranchNode;
+    std::shared_ptr<PipelineNode> OutboundSink;
+    std::shared_ptr<PipelineNode> InboundTarget;
   };
 
   StateMachine<State::kNone,

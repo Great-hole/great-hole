@@ -16,10 +16,13 @@ foreach(suffix "" "-asan")
     BackoffTimer.cpp
     Pipeline.cpp
     Endpoint.cpp
+    EndpointNode.cpp
     Filter.cpp
     EndpointUdp.cpp
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
+    PipelineGraph.cpp
+    PipelineRoutingNodes.cpp
     UtilConsole.cpp
   )
 

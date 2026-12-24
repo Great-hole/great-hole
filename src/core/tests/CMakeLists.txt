@@ -38,3 +38,9 @@ target_compile_options(pipeline_test PRIVATE -fsanitize=address)
 target_link_options(pipeline_test PRIVATE -fsanitize=address)
 gtest_discover_tests(pipeline_test)
 
+add_executable(pipeline_graph_test TestPipelineGraph.cpp)
+target_link_libraries(pipeline_graph_test PRIVATE great-hole-core-asan GTest::gtest_main)
+target_compile_options(pipeline_graph_test PRIVATE -fsanitize=address)
+target_link_options(pipeline_graph_test PRIVATE -fsanitize=address)
+gtest_discover_tests(pipeline_graph_test)
+

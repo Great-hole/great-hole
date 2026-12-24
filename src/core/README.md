@@ -16,8 +16,14 @@ Endpoints abstract data sources and sinks. They represent network interfaces, so
 Filters process packet payloads as they flow through pipelines.
 - **`FilterXor`**: Simple byte-wise XOR obfuscation filter.
 
-### 3. Pipelines (`Pipeline.hpp`)
-Pipelines connect endpoints and filters together to define the flow of packets, managing buffer allocations, routing callbacks, and fiber lifecycles.
+### 3. Pipelines (`Pipeline.hpp`) & Directed Graph Pipeline (`PipelineGraph.hpp`)
+- **`Pipeline`**: Legacy point-to-point bidirectional pipe (`Endpoint A <-> [Filters] <-> Endpoint B`).
+- **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for multi-input / multi-output topologies:
+  - **`PipelineNode` / `GraphWorkerNode`**: Minimal virtual datapath edge contract (`GetName()`, `Push(Packet&, Cancel&)`) and optional fiber-worker contract.
+  - **`EndpointNode`**: Pure single-caller adapter around `gh::Endpoint` (no internal mutex or queue).
+  - **`FanInNode`**: Direct-mode `N → 1` serializer (`Select`-cancellable `Omni::Fiber::Mutex`, plus `Drain()` for hot-swap synchronization).
+  - **`FanOutNode`**: Broadcast/tee `1 → N` node (clones packets to secondary targets, passes original to primary, optional error isolation).
+  - **`FilterNode` / `TapNode`**: Inline zero-copy transforms and read-only observers.
 
 ### 4. Packet Builder & Parser (`PacketBuilder.hpp`)
 A header-only declarative framework for validating, building, and parsing binary packets at compile time.

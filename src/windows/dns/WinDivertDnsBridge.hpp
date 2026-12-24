@@ -35,6 +35,9 @@ public:
   [[nodiscard]] auto GetName() const -> std::string override { return "WinDivertDnsBridge"; }
 
   [[nodiscard]] auto GetDnsForwarderConfiguration() const -> Interface::DnsForwarderConfiguration;
+  [[nodiscard]] auto GetEndpointListener() const -> std::shared_ptr<DnsPacketEndpoint> {
+    return _DnsForwarder ? _DnsForwarder->GetEndpointListener().lock() : nullptr;
+  }
   auto UpdateConfiguration(const Interface::WinDivertDnsConfiguration& config) -> Omni::Fiber::Coroutine<ErrorCode>;
 
   // Scenario 1 (dnscache SplitRule::Callback):
