@@ -31,6 +31,11 @@ auto PipelineGraph::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
       co_await current.Join(entry.Fiber);
     }
   }
+  for (const auto& entry : _Workers) {
+    if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
+      epNode->SetReadTarget(nullptr);
+    }
+  }
   _Workers.clear();
 
   BOOST_LOG_TRIVIAL(info) << std::format("{} stopped", _Name);
