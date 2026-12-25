@@ -9,6 +9,7 @@ This document describes the internal architecture, template design patterns, con
 `PacketBuilder.hpp` is a header-only library enabling zero-copy, compile-time offset computation and validation of packet headers using modern C++23 features.
 
 ### Class Layout
+
 - **`PacketComponentContainer`**:
   - Encapsulates a layout of fields and points to the next chained component.
   - Form: `template <typename FieldsTuple, typename NextComponent> class PacketComponentContainer;`
@@ -27,6 +28,7 @@ This document describes the internal architecture, template design patterns, con
     ```
 
 ### PacketBuilder & Parser Flow
+
 - **`PacketBuilder`**: Employs a fluent builder API where invoking `operator()` processes fields, sets the data in a zero-copy `std::span`, and returns a builder pointing to the next component:
   ```
   PacketBuilder<ComponentA> -> operator() -> PacketBuilder<ComponentB>
@@ -56,7 +58,7 @@ graph LR
 - **Control-Plane Ownership**: `PipelineGraph` inherits from `RpcServiceBase` so RPC shutdown (`CloseRpc()`) precedes worker join during `Stop()` and unstarted graphs destroy cleanly. All `GraphWorkerNode` fibers (`EndpointNode` reader loops) are spawned and joined exclusively on `PipelineGraph`'s control fiber to satisfy OmniFiber's parent-child join rule.
 - **Snapshot Derivation (`GetSnapshot()`)**: `PipelineGraph` does not maintain a parallel edge map; `GetSnapshot()` performs a BFS from each active `EndpointNode` worker's `GetReadTarget()` through `PipelineNode::GetDownstreamNodes()`, using a visited set and deduplicating `(From, To)` edges so the snapshot always matches live packet routing.
 - **Minimal Virtual Interface**: `PipelineNode` exposes `GetName()`, `Push(Packet&, Cancel&)`, and `GetDownstreamNodes()`; `GraphWorkerNode` exposes `GetWorkerName()` and `RunWorker(Cancel& stop)`. Concrete node classes (`EndpointNode`, `FanInNode`, `FanOutNode`, `FilterNode`, `TapNode`) handle their own control-plane APIs.
-- **Pure `EndpointNode`**: Contains no internal mutex or queue. `GetOutputSink()` caches a `std::weak_ptr<OutputSink>` (avoiding an `EndpointNode` ↔ `OutputSink` reference cycle). `RunWorker(Cancel& stop)` passes `stop` directly into `Endpoint::Read` / `PipelineNode::Push`, holds an RAII `PipielineUsageCounter` guard, skips non-critical read errors, updates `TrafficStats`, and invokes `OnEof` on `kEndOfStream`.
+- **Pure `EndpointNode`**: Contains no internal mutex or queue. `GetOutputSink()` caches a `std::weak_ptr<OutputSink>` (avoiding an `EndpointNode` ↔ `OutputSink` reference cycle). `RunWorker(Cancel& stop)` passes `stop` directly into `Endpoint::Read` / `PipelineNode::Push`, holds an RAII `PipelineUsageCounter` guard, skips non-critical read errors, updates `TrafficStats`, and invokes `OnEof` on `kEndOfStream`.
 - **`FanInNode` (`Direct` mode)**: Moves write serialization out of `EndpointNode` using a selectable `Omni::Fiber::Mutex` paired with `Omni::Fiber::Select` and `cancel.GetFiberCancelEvent()`. Exposes `Drain()` to wait for any in-flight downstream `Push()` to finish before stopping a replaced endpoint.
 - **`FanOutNode` (Broadcast / Tee)**: Snapshots targets before iterating, clones packets (including `Packet::_Mark`) to `N-1` secondary targets, passes the original packet to the primary target, and optionally isolates secondary errors.
 
@@ -65,16 +67,19 @@ graph LR
 ## 3. Dynamic UDP Multiplexing (`EndpointUdpDynMux`)
 
 `EndpointUdpDynMux` implements dynamic channel multiplexing on a single UDP port.
+
 - State machines are managed via asynchronous keepalives, version negotiation, and re-keying/address migration.
 - For detailed bitwise layouts, refer to [EndpointUdpDynMuxProtocol.md](file:///home/kghost/workspace/great-hole/src/core/EndpointUdpDynMuxProtocol.md).
 
 ### Renegotiation & State Transitions
+
 - **`INVALID_CHANNEL` Reset**: If a running channel receives an `INVALID_CHANNEL` message from its peer, it resets its state to `State::kNegotiating` and clears its remote channel ID.
 - **Write Verification**: When writing data packets to a channel, the channel verifies that its internal state is `State::kRunning`. Otherwise, it returns `kInvalidPacketSession`.
 - **Negotiation Race Prevention**: During renegotiation (e.g., when a endpoint restarts and binds to the same port), the initiator sends `INITIATE` and waits for a response. The responder receives the message, sends its own `INITIATE` back, and transitions to `State::kRunning`. However, because sending is asynchronous, the initiator might reach `State::kRunning` first while the responder is still finishing its send coroutine and hasn't yet entered `State::kRunning`. Any data packet sent by the initiator at this exact instant will be received by the responder while it is still in `State::kNegotiating`, causing the packet to be rejected as `INVALID_CHANNEL`.
-  - *Fix for Tests*: Unit tests verifying renegotiation must wait until **both** endpoints have fully transitioned to `State::kRunning` before attempting to transmit data.
+  - _Fix for Tests_: Unit tests verifying renegotiation must wait until **both** endpoints have fully transitioned to `State::kRunning` before attempting to transmit data.
 
 ### Graceful Stop & Pipe Teardown Deadlock Prevention
+
 - **The Issue**: Previously, during `DoGracefulStop()`, channels and endpoints called `co_await GetProducer().Close()`. However, `Close()` blocks if the pipe is full (cooperatively waiting for the consumer to read). Since the consumer loop has already exited, the pipe will never be read, causing an indefinite block. If `ReadLoop` was also blocked on `Put()`, a deadlock occurred and blocked all incoming UDP packets.
 - **The Solution**: We introduced `Consumer::DiscardAndClose()` on the `Pipe`, which synchronously and immediately sets the pipe state to `Closed`, discards any buffered data, and wakes up all blocked readers/writers (who return `PipeClosed`). All channel/endpoint stop routines now use `DiscardAndClose()` to prevent deadlocks and ensure non-blocking cleanup. We also renamed the cooperative producer-side `Close()` to `Shutdown()`.
 
@@ -83,7 +88,7 @@ graph LR
 ## 4. UDP Endpoint Startup Error Handling & Resource Cleanup
 
 During `DoStart()` in `EndpointUdp`, `EndpointUdpMux`, and `EndpointUdpDynMux`:
+
 - Sockets execute `_Socket.open()`, `_Socket.set_option()`, and `_Socket.bind(_Local)`.
 - If `bind()` fails (for example on duplicate bind attempt with `WSAEADDRINUSE`), Boost.Asio throws `boost::system::system_error` (wrapped in `boost::wrapexcept`). Because `boost::system::system_error` inherits from `std::runtime_error` rather than `std::system_error`, catching `const std::system_error&` will fail to catch it.
 - Sockets explicitly catch `boost::system::system_error`, extract the underlying error code, and ensure that if the socket was already opened prior to `bind()`, `_Socket.close()` is called to prevent descriptor or port handle leaks on failed startup.
-

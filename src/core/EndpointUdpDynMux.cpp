@@ -187,7 +187,7 @@ auto UdpDynMux::Channel::DoWorkRunning() -> Omni::Fiber::Coroutine<UdpDynMux::Ch
 }
 
 auto UdpDynMux::Channel::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  co_await _PipielineUsageCounter.WaitPipeline();
+  co_await _PipelineUsageCounter.WaitPipeline();
   _DataPacket.GetConsumer().DiscardAndClose();
   _ControlPacket.GetConsumer().DiscardAndClose();
   co_return ErrorCode{};
@@ -464,8 +464,8 @@ auto UdpDynMux::CreateChannel(const UdpDynMux::PskType& psk, ChannelNotification
 auto UdpDynMux::CreateChannel(const UdpDynMux::PskType& psk, ChannelNotificationTarget& target,
                               std::shared_ptr<ResolverEndpoint> resolver)
     -> Omni::Fiber::Coroutine<std::shared_ptr<UdpDynMux::Channel>> {
-  auto reply = co_await RunInService(
-      [&udp = *this, psk, resolver, &target] -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
+  auto reply =
+      co_await RunInService([&udp = *this, psk, resolver, &target] -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
         auto now = std::chrono::steady_clock::now();
         auto channel = std::make_shared<Channel>(udp, psk, udp.AllocateUniqueRxId(), target, resolver);
         channel->_LastSeen = now;

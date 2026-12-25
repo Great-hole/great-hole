@@ -56,8 +56,7 @@ auto VpnOutboundNode::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Corou
   RoutingMode::OutputSelector outputSelector(_RoutingMode);
   auto route = _ConnectionTracker.LookupAndUpdate<ConnectionTracker::ConnectionDirectionOutput>(packet, outputSelector);
   if (!route) {
-    BOOST_LOG_TRIVIAL(debug) << _Name << ": LookupAndUpdate failed: " << route.error().message()
-                             << ", dropping packet";
+    BOOST_LOG_TRIVIAL(debug) << _Name << ": LookupAndUpdate failed: " << route.error().message() << ", dropping packet";
     co_return ErrorCode{};
   }
   co_return co_await RouteByMark(packet, cancel, route.value());
@@ -73,43 +72,42 @@ auto VpnOutboundNode::RouteByMark(Packet& packet, Cancel& cancel, const std::sha
   } else {
     mark = dynamic_cast<VpnClient::Mark*>(&packet.GetMark());
   }
-  if (!mark) {
+  if (mark == nullptr) {
     co_return ErrorCode{};
   }
   std::shared_ptr<PipelineNode> target;
 
   // Snapshot the target sink synchronously without holding State.Action across co_await.
-  std::visit(
-      Overload{
-          [&](VpnClient::Mark::ToBeSelected) {
-            assert(false && "should not reach here");
-            std::unreachable();
-          },
-          [&](VpnClient::Mark::Bypass) {
-            assert(false && "should not reach here");
-            std::unreachable();
-          },
-          [&](VpnClient::Mark::Discard) { BOOST_LOG_TRIVIAL(debug) << _Name << ": Packet marked Discard"; },
-          [&](const VpnClient::Mark::RouteVia& via) {
-            if (auto session = via.Endpoint.lock()) {
-              if (session->State.IsState<VpnClientSession::State::kRunning>()) {
-                target = session->State.GetData<VpnClientSession::State::kRunning>().OutboundSink;
-              } else {
-                BOOST_LOG_TRIVIAL(info) << _Name << ": Session is not running, dropping packet";
-              }
-            } else {
-              BOOST_LOG_TRIVIAL(info) << _Name << ": Session is expired, dropping packet";
-            }
-          },
-          [&](const VpnClient::Mark::DnsForward& dnsForward) {
-            if (auto iter = _LocalBranches.find(dnsForward.Listener); iter != _LocalBranches.end()) {
-              target = iter->second;
-            } else {
-              BOOST_LOG_TRIVIAL(debug) << _Name << ": DnsForward listener is not attached, dropping packet";
-            }
-          },
-      },
-      mark->GetValue());
+  std::visit(Overload{
+                 [&](VpnClient::Mark::ToBeSelected) {
+                   assert(false && "should not reach here");
+                   std::unreachable();
+                 },
+                 [&](VpnClient::Mark::Bypass) {
+                   assert(false && "should not reach here");
+                   std::unreachable();
+                 },
+                 [&](VpnClient::Mark::Discard) { BOOST_LOG_TRIVIAL(debug) << _Name << ": Packet marked Discard"; },
+                 [&](const VpnClient::Mark::RouteVia& via) {
+                   if (auto session = via.Endpoint.lock()) {
+                     if (session->State.IsState<VpnClientSession::State::kRunning>()) {
+                       target = session->State.GetData<VpnClientSession::State::kRunning>().OutboundSink;
+                     } else {
+                       BOOST_LOG_TRIVIAL(info) << _Name << ": Session is not running, dropping packet";
+                     }
+                   } else {
+                     BOOST_LOG_TRIVIAL(info) << _Name << ": Session is expired, dropping packet";
+                   }
+                 },
+                 [&](const VpnClient::Mark::DnsForward& dnsForward) {
+                   if (auto iter = _LocalBranches.find(dnsForward.Listener); iter != _LocalBranches.end()) {
+                     target = iter->second;
+                   } else {
+                     BOOST_LOG_TRIVIAL(debug) << _Name << ": DnsForward listener is not attached, dropping packet";
+                   }
+                 },
+             },
+             mark->GetValue());
 
   if (!target) {
     co_return ErrorCode{};

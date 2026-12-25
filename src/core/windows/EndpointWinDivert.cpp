@@ -89,7 +89,7 @@ auto WinDivert::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
     _WriteEvent = nullptr;
   }
 
-  co_await _PipielineUsageCounter.WaitPipeline();
+  co_await _PipelineUsageCounter.WaitPipeline();
 
   _PcapWriter.reset();
 

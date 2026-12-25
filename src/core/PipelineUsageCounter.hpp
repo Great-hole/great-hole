@@ -7,16 +7,16 @@
 
 namespace gh {
 
-class PipielineUsageCounter {
+class PipelineUsageCounter {
 public:
   void AddPipeline() {
     _PipelineCount++;
-    BOOST_LOG_TRIVIAL(debug) << "PipielineUsageCounter(" << this << ") AddPipeline count: " << _PipelineCount;
+    BOOST_LOG_TRIVIAL(debug) << "PipelineUsageCounter(" << this << ") AddPipeline count: " << _PipelineCount;
   }
 
   void RemovePipeline() {
     _PipelineCount--;
-    BOOST_LOG_TRIVIAL(debug) << "PipielineUsageCounter(" << this << ") RemovePipeline count: " << _PipelineCount;
+    BOOST_LOG_TRIVIAL(debug) << "PipelineUsageCounter(" << this << ") RemovePipeline count: " << _PipelineCount;
     if (_PipelineCount == 0) {
       _AllPipelineStopped.Fire();
     }

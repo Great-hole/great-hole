@@ -336,9 +336,9 @@ auto VpnClient::AttachLocalEndpoint(std::shared_ptr<DnsPacketEndpoint> endpoint)
 
   auto branchNode = std::make_shared<EndpointNode>(endpoint, std::format("LocalEndpoint[{}]", endpoint->GetName()));
   auto outputSink = branchNode->GetOutputSink();
-  auto inboundNode =
-      std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", endpoint->GetName()), *_ConnectionTracker,
-                                       *_RunningContext->Mode, std::weak_ptr<VpnClientSession>{}, _RunningContext->OsFanIn);
+  auto inboundNode = std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", endpoint->GetName()),
+                                                      *_ConnectionTracker, *_RunningContext->Mode,
+                                                      std::weak_ptr<VpnClientSession>{}, _RunningContext->OsFanIn);
 
   auto errAttach = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundNode);
   if (errAttach) {

@@ -10,7 +10,7 @@
 #include "ErrorCode.hpp"
 #include "Filter.hpp"
 #include "GetCurrentOmniFiber.hpp"
-#include "PipielineUsageCounter.hpp"
+#include "PipelineUsageCounter.hpp"
 
 namespace gh {
 
@@ -37,10 +37,10 @@ auto Pipeline::RunDirection(std::shared_ptr<Endpoint> input, std::shared_ptr<End
                             Pipeline::Direction direction) -> Omni::Fiber::Coroutine<void> {
   BOOST_LOG_TRIVIAL(info) << std::format("{} direction started", GetNameWithDirection(direction));
   struct ActivePipelineGuard {
-    PipielineUsageCounter& In;
-    PipielineUsageCounter& Out;
+    PipelineUsageCounter& In;
+    PipelineUsageCounter& Out;
     ActivePipelineGuard(Endpoint& input, Endpoint& output)
-        : In(input.GetPipielineUsageCounter()), Out(output.GetPipielineUsageCounter()) {
+        : In(input.GetPipelineUsageCounter()), Out(output.GetPipelineUsageCounter()) {
       In.AddPipeline();
       Out.AddPipeline();
     }

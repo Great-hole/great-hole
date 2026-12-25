@@ -4,17 +4,17 @@
 #include "Coroutine.hpp"
 #include "ErrorCode.hpp"
 #include "Packet.hpp"
-#include "PipielineUsageCounter.hpp"
+#include "PipelineUsageCounter.hpp"
 #include "ServiceBase.hpp"
 
 namespace gh {
 
 class EndpointMixin : public ServiceBase {
 public:
-  auto GetPipielineUsageCounter() -> PipielineUsageCounter& { return _PipielineUsageCounter; }
+  auto GetPipelineUsageCounter() -> PipelineUsageCounter& { return _PipelineUsageCounter; }
 
 protected:
-  PipielineUsageCounter _PipielineUsageCounter;
+  PipelineUsageCounter _PipelineUsageCounter;
 };
 
 class EndpointInput {

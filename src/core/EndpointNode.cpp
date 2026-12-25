@@ -6,7 +6,7 @@
 
 #include <boost/log/trivial.hpp>
 
-#include "PipielineUsageCounter.hpp"
+#include "PipelineUsageCounter.hpp"
 
 namespace gh {
 
@@ -52,8 +52,8 @@ auto EndpointNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
   }
 
   struct ActivePipelineGuard {
-    PipielineUsageCounter& Counter;
-    explicit ActivePipelineGuard(Endpoint& ep) : Counter(ep.GetPipielineUsageCounter()) { Counter.AddPipeline(); }
+    PipelineUsageCounter& Counter;
+    explicit ActivePipelineGuard(Endpoint& ep) : Counter(ep.GetPipelineUsageCounter()) { Counter.AddPipeline(); }
     ~ActivePipelineGuard() { Counter.RemovePipeline(); }
   } guard(*endpoint);
 
