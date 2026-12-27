@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@ public:
     return {};
   }
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto PushBatch(std::span<Packet> packets, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   void SetOutput(std::shared_ptr<PipelineNode> output) { _Output = std::move(output); }
   [[nodiscard]] auto GetOutput() const -> std::shared_ptr<PipelineNode> { return _Output; }

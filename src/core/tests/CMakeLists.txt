@@ -19,6 +19,12 @@ target_link_options(udp_dyn_mux_test PRIVATE -fsanitize=address)
 gtest_discover_tests(udp_dyn_mux_test)
 
 if(NOT WIN32)
+add_executable(tun_test TestTun.cpp)
+target_link_libraries(tun_test PRIVATE great-hole-core-asan GTest::gtest_main)
+target_compile_options(tun_test PRIVATE -fsanitize=address)
+target_link_options(tun_test PRIVATE -fsanitize=address)
+gtest_discover_tests(tun_test)
+
 add_executable(tun_split_ip_test TestTunSplitIp.cpp)
 target_link_libraries(tun_split_ip_test PRIVATE great-hole-core-asan GTest::gtest_main)
 target_compile_options(tun_split_ip_test PRIVATE -fsanitize=address)

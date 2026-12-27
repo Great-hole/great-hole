@@ -92,3 +92,14 @@ During `DoStart()` in `EndpointUdp`, `EndpointUdpMux`, and `EndpointUdpDynMux`:
 - Sockets execute `_Socket.open()`, `_Socket.set_option()`, and `_Socket.bind(_Local)`.
 - If `bind()` fails (for example on duplicate bind attempt with `WSAEADDRINUSE`), Boost.Asio throws `boost::system::system_error` (wrapped in `boost::wrapexcept`). Because `boost::system::system_error` inherits from `std::runtime_error` rather than `std::system_error`, catching `const std::system_error&` will fail to catch it.
 - Sockets explicitly catch `boost::system::system_error`, extract the underlying error code, and ensure that if the socket was already opened prior to `bind()`, `_Socket.close()` is called to prevent descriptor or port handle leaks on failed startup.
+
+---
+
+## 5. Packet Headroom, Non-Intrusive Batching & TUN Write Reliability
+
+- **Zero-Copy Header Headroom (`Packet::kReservedFront = 128`)**: `Packet` reserves 128 bytes of leading headroom by default so multi-layer transport encapsulations (such as `UdpDynMux` 2-byte channel prefix, FEC headers, and outer `TcpPool` or `FakeTcp` IPv4 + 60-byte TCP headers) can `PushFront` in-place without reallocating or copying payloads.
+- **Non-Intrusive Dataplane Batching (`ReadBatch` / `WriteBatch` / `PushBatch`)**:
+  - `EndpointInput::ReadBatch` and `EndpointOutput::WriteBatch` provide default single-packet fallbacks so existing endpoints remain source-compatible without invasive inheritance or raw callbacks.
+  - On Linux, `EndpointTun::ReadBatch` drains queued non-blocking packets after the initial async readiness wake-up, while `EndpointUdp::WriteBatchTo` and `EndpointUdpDynMux::WriteBatchTo` transmit bursts via `::sendmmsg(..., MSG_DONTWAIT)` (normalizing IPv4 peers to IPv4-mapped IPv6 addresses on dual-stack `AF_INET6` sockets and falling back to `async_send_to` on `EAGAIN`).
+  - `EndpointNode::RunWorker` reuses its pre-allocated `Packet` batch vector across iterations (resetting `_Offset`, `_Length`, and `_Mark` whenever `_Data` was not moved away downstream), and `FanInNode::PushBatch` acquires its `Omni::Fiber::Mutex` once per burst.
+- **TUN Partial-Write & Send-Buffer Tuning (`EndpointTun`)**: `Tun::Write` loops across partial `async_write_some` completions and transient `would_block`/`try_again` errors until the entire packet is written, preventing silent tail truncation in `NDEBUG` builds. `Tun::DoStart` opens `/dev/net/tun` with `O_CLOEXEC` and applies best-effort `TUNSETSNDBUF` (`Tun::kDefaultSendBufferBytes = 8 MiB` by default, configurable via `Tun::Options`).
