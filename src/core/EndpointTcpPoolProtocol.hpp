@@ -8,6 +8,7 @@
 #include <string_view>
 #include <tuple>
 
+#include "ChaCha20Poly1305.hpp"
 #include "MultiConnScheduler.hpp"
 #include "TransportAuth.hpp"
 #include "Utils/PacketBuilder.hpp"
@@ -16,6 +17,8 @@ namespace gh {
 
 struct TcpPoolConfig {
   bool Bbr = true;
+  TransportCipher Cipher = TransportCipher::kNone;
+  bool ObfuscateLength = true;
   uint32_t TarpitMinMs = 3000;
   uint32_t TarpitMaxMs = 10000;
   std::size_t MaxTarpitConns = 16;
@@ -69,6 +72,41 @@ inline constexpr std::size_t kMaxHandshakePad = 63;
 
 inline constexpr std::string_view kLabelC2S = "GH-TCP-POOL-v1-C2S";
 inline constexpr std::string_view kLabelS2C = "GH-TCP-POOL-v1-S2C";
+inline constexpr std::string_view kLabelKeys = "GH-TCP-POOL-v1-KEYS";
+
+[[nodiscard]] constexpr auto EncodeHandshakeFlags(TransportCipher cipher, bool obfuscateLen) noexcept -> uint8_t {
+  const uint8_t obfBit = (cipher != TransportCipher::kNone && obfuscateLen) ? 0x80U : 0x00U;
+  return static_cast<uint8_t>((static_cast<uint8_t>(cipher) & 0x0FU) | obfBit);
+}
+
+inline void DeriveTransportAeadPair(std::span<const uint8_t> psk,
+                                    std::span<const uint8_t, kTransportNonceSize> clientNonce,
+                                    std::span<const uint8_t, kTransportNonceSize> serverNonce,
+                                    std::string_view hkdfInfo, bool isServer, TransportCipher cipher, bool obfuscateLen,
+                                    TransportAeadSession& txOut, TransportAeadSession& rxOut) {
+  if (cipher == TransportCipher::kNone) {
+    txOut.InitPlain();
+    rxOut.InitPlain();
+    return;
+  }
+  std::array<uint8_t, kTransportNonceSize * 2U> salt{};
+  std::ranges::copy(clientNonce, salt.begin());
+  std::ranges::copy(serverNonce, std::span<uint8_t>(salt).subspan(kTransportNonceSize).begin());
+  std::array<uint8_t, TransportAeadSession::kDirectionalMaterialBytes * 2U> keyMat{};
+  HkdfSha256(psk, salt, hkdfInfo, keyMat);
+  const auto c2sSpan = std::span<const uint8_t>(keyMat).first<TransportAeadSession::kDirectionalMaterialBytes>();
+  const auto s2cSpan = std::span<const uint8_t>(keyMat)
+                           .subspan(TransportAeadSession::kDirectionalMaterialBytes)
+                           .first<TransportAeadSession::kDirectionalMaterialBytes>();
+  if (isServer) {
+    txOut.InitChaCha20Poly1305(s2cSpan, obfuscateLen);
+    rxOut.InitChaCha20Poly1305(c2sSpan, obfuscateLen);
+  } else {
+    txOut.InitChaCha20Poly1305(c2sSpan, obfuscateLen);
+    rxOut.InitChaCha20Poly1305(s2cSpan, obfuscateLen);
+  }
+  SecureZeroMemorySpan(keyMat);
+}
 
 enum class FrameType : uint8_t {
   kDataBatch = 0x01,

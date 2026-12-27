@@ -24,6 +24,12 @@ target_compile_options(fake_tcp_test PRIVATE -fsanitize=address)
 target_link_options(fake_tcp_test PRIVATE -fsanitize=address)
 gtest_discover_tests(fake_tcp_test)
 
+add_executable(chacha20_poly1305_test TestChaCha20Poly1305.cpp)
+target_link_libraries(chacha20_poly1305_test PRIVATE great-hole-core-asan GTest::gtest_main)
+target_compile_options(chacha20_poly1305_test PRIVATE -fsanitize=address)
+target_link_options(chacha20_poly1305_test PRIVATE -fsanitize=address)
+gtest_discover_tests(chacha20_poly1305_test)
+
 add_executable(udp_dyn_mux_test TestUdpDynMux.cpp)
 target_link_libraries(udp_dyn_mux_test PRIVATE great-hole-core-asan GTest::gtest_main)
 target_compile_options(udp_dyn_mux_test PRIVATE -fsanitize=address)

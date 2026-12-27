@@ -24,6 +24,7 @@
 #include <boost/log/trivial.hpp>
 
 #include "Cancel.hpp"
+#include "ChaCha20Poly1305.hpp"
 #include "Coroutine.hpp"
 #include "Endpoint.hpp"
 #include "EndpointTcpPoolProtocol.hpp"
@@ -48,6 +49,7 @@ namespace {
 
 constexpr std::string_view kFakeTcpLabelC2S = "GH-FAKETCP-v1-C2S";
 constexpr std::string_view kFakeTcpLabelS2C = "GH-FAKETCP-v1-S2C";
+constexpr std::string_view kFakeTcpLabelKeys = "GH-FAKETCP-v1-KEYS";
 
 enum class SegFrameType : uint8_t {
   kData = 0x01,
@@ -92,64 +94,6 @@ constexpr std::size_t kMaxSackQueuePerAck = 8U;
 
 [[nodiscard]] auto FormatIpv4HostOrder(uint32_t hostOrderIp) -> std::string {
   return boost::asio::ip::address_v4(hostOrderIp).to_string();
-}
-
-[[nodiscard]] auto SealSegmentFrame(SegFrameType frameType, std::span<const uint8_t> inner, std::span<uint8_t> dst)
-    -> std::size_t {
-  const std::size_t total = kFrameHeaderLen + inner.size();
-  if (inner.size() > kMaxInnerPayloadLen || dst.size() < total) {
-    return 0U;
-  }
-  PacketBuilder<SegmentFrameHeaderComponent, 0>{dst.first(kFrameHeaderLen)}(static_cast<uint16_t>(inner.size()),
-                                                                            static_cast<uint8_t>(frameType));
-  if (!inner.empty()) {
-    std::ranges::copy(inner, dst.subspan(kFrameHeaderLen).begin());
-  }
-  return total;
-}
-
-[[nodiscard]] auto OpenSegmentFrame(std::span<const uint8_t> src, SegFrameType& frameTypeOut,
-                                    std::span<const uint8_t>& innerOut, std::size_t& wireUsedOut) noexcept -> bool {
-  if (!SegmentFrameHeaderComponent::Validate(src)) {
-    return false;
-  }
-  uint16_t innerLen = 0;
-  uint8_t rawType = 0;
-  PacketParser<int, SegmentFrameHeaderComponent, 0>{src.first(kFrameHeaderLen)}(
-      [&innerLen, &rawType](uint16_t parsedLen, uint8_t parsedType) -> int {
-        innerLen = parsedLen;
-        rawType = parsedType;
-        return 0;
-      });
-  if (innerLen > kMaxInnerPayloadLen) {
-    return false;
-  }
-  const std::size_t wireTotal = kFrameHeaderLen + static_cast<std::size_t>(innerLen);
-  if (wireTotal > src.size()) {
-    return false;
-  }
-  if (rawType != static_cast<uint8_t>(SegFrameType::kData) && rawType != static_cast<uint8_t>(SegFrameType::kPing) &&
-      rawType != static_cast<uint8_t>(SegFrameType::kPong)) {
-    return false;
-  }
-  frameTypeOut = static_cast<SegFrameType>(rawType);
-  innerOut = src.subspan(kFrameHeaderLen, innerLen);
-  wireUsedOut = wireTotal;
-  return true;
-}
-
-[[nodiscard]] auto ValidateAllFramesInSegment(std::span<const uint8_t> segPayload) noexcept -> bool {
-  std::size_t offset = 0;
-  while (offset < segPayload.size()) {
-    SegFrameType ftype = SegFrameType::kData;
-    std::span<const uint8_t> inner{};
-    std::size_t used = 0;
-    if (!OpenSegmentFrame(segPayload.subspan(offset), ftype, inner, used) || used == 0U) {
-      return false;
-    }
-    offset += used;
-  }
-  return offset == segPayload.size();
 }
 
 enum class TcpPhase : uint8_t {
@@ -218,6 +162,8 @@ struct FakeTcp::ConnState : public std::enable_shared_from_this<ConnState> {
   std::array<uint8_t, kTransportNonceSize> ClientNonce{};
   std::array<uint8_t, 256> HsRxBuf{};
   std::size_t HsRxLen = 0;
+  TransportAeadSession TxAead;
+  TransportAeadSession RxAead;
 
   uint32_t InflightBytes = 0;
   std::deque<std::unique_ptr<TxSeg>> Unacked;
@@ -755,8 +701,9 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
       WriteRecordHeader(hello, static_cast<uint16_t>(bodyLen));
 
       auto helloBody = std::span<uint8_t>(hello).subspan(kRecordHeaderSize, bodyLen);
+      const uint8_t expectedFlags = EncodeHandshakeFlags(_Cfg.Cipher, _Cfg.ObfuscateLength);
       PacketBuilder<ClientHelloPrefixComponent, 0>{helloBody}(
-          kProtoVersion, uint8_t{0}, static_cast<uint16_t>(conn->SlotIdx), UnixSeconds(),
+          kProtoVersion, expectedFlags, static_cast<uint16_t>(conn->SlotIdx), UnixSeconds(),
           std::span<const uint8_t, kTransportNonceSize>(conn->ClientNonce), padLen);
       if (padLen > 0U) {
         FillRandomBytes(helloBody.subspan(kClientHelloPrefixLen, padLen));
@@ -991,12 +938,11 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
               padLen = plen;
               return 0;
             });
-        (void)flags;
-
+        const uint8_t expectedFlags = EncodeHandshakeFlags(_Cfg.Cipher, _Cfg.ObfuscateLength);
         const uint64_t nowSec = UnixSeconds();
         const uint64_t diffSec = (nowSec > cliTs) ? (nowSec - cliTs) : (cliTs - nowSec);
-        if (ver != kProtoVersion || padLen > kMaxHandshakePad || recLen != kClientHelloMinLen + padLen ||
-            diffSec > _Cfg.ReplayWindowSec) {
+        if (ver != kProtoVersion || flags != expectedFlags || padLen > kMaxHandshakePad ||
+            recLen != kClientHelloMinLen + padLen || diffSec > _Cfg.ReplayWindowSec) {
           bad = true;
         } else {
           const std::size_t signedLen = kClientHelloPrefixLen + padLen;
@@ -1043,7 +989,8 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
 
       auto respBody = std::span<uint8_t>(resp).subspan(kRecordHeaderSize, respBodyLen);
       PacketBuilder<ServerAcceptPrefixComponent, 0>{respBody}(
-          kProtoVersion, uint8_t{0}, std::span<const uint8_t, kTransportNonceSize>(srvNonce), srvPadLen);
+          kProtoVersion, EncodeHandshakeFlags(_Cfg.Cipher, _Cfg.ObfuscateLength),
+          std::span<const uint8_t, kTransportNonceSize>(srvNonce), srvPadLen);
       if (srvPadLen > 0U) {
         FillRandomBytes(respBody.subspan(kServerAcceptPrefixLen, srvPadLen));
       }
@@ -1053,6 +1000,8 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
       std::ranges::copy(respMac, respBody.subspan(respSignedLen, kSha256DigestSize).begin());
 
       conn->SlotIdx = remoteSlot;
+      DeriveTransportAeadPair(matchedCh->_Psk, cliNonce, srvNonce, kFakeTcpLabelKeys, true, _Cfg.Cipher,
+                              _Cfg.ObfuscateLength, conn->TxAead, conn->RxAead);
       const auto helloWireLen = static_cast<uint32_t>(kRecordHeaderSize + recLen);
       conn->RxDataBaseSeq32 = (conn->Irs + 1U) + helloWireLen;
       conn->RcvNxt = conn->RxDataBaseSeq32;
@@ -1094,17 +1043,20 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
       uint8_t srvVer = 0;
       uint8_t srvFlags = 0;
       uint8_t srvPad = 0;
+      std::array<uint8_t, kTransportNonceSize> srvNonce{};
       PacketParser<int, ServerAcceptPrefixComponent, 0>{srvBody}(
-          [&](uint8_t parsedVer, uint8_t parsedFlags, std::span<const uint8_t, kTransportNonceSize> /*nonce*/,
+          [&](uint8_t parsedVer, uint8_t parsedFlags, std::span<const uint8_t, kTransportNonceSize> nonceSpan,
               uint8_t plen) -> int {
             srvVer = parsedVer;
             srvFlags = parsedFlags;
+            std::ranges::copy(nonceSpan, srvNonce.begin());
             srvPad = plen;
             return 0;
           });
-      (void)srvFlags;
 
-      if (srvVer != kProtoVersion || srvPad > kMaxHandshakePad || recLen != kServerAcceptMinLen + srvPad) {
+      const uint8_t expectedFlags = EncodeHandshakeFlags(_Cfg.Cipher, _Cfg.ObfuscateLength);
+      if (srvVer != kProtoVersion || srvFlags != expectedFlags || srvPad > kMaxHandshakePad ||
+          recLen != kServerAcceptMinLen + srvPad) {
         bad = true;
       } else {
         const std::size_t srvSigned = kServerAcceptPrefixLen + srvPad;
@@ -1113,6 +1065,9 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
         const auto gotMac = srvBody.subspan(srvSigned, kSha256DigestSize).first<kSha256DigestSize>();
         if (!ConstantTimeEqual32(expected, gotMac)) {
           bad = true;
+        } else {
+          DeriveTransportAeadPair(channel->_Psk, conn->ClientNonce, srvNonce, kFakeTcpLabelKeys, false, _Cfg.Cipher,
+                                  _Cfg.ObfuscateLength, conn->TxAead, conn->RxAead);
         }
       }
     }
@@ -1180,23 +1135,7 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
       return;
     }
 
-    // Validate complete frame tiling before delivering any frames from this segment
-    if (!ValidateAllFramesInSegment(pay)) {
-      BOOST_LOG_TRIVIAL(warning) << GetName() << " malformed segment frame tiling at seq=" << segSeq;
-      return;
-    }
-
-    std::size_t off = 0;
-    while (off < pay.size()) {
-      const uint32_t frameSeq32 = segSeq + static_cast<uint32_t>(off);
-      SegFrameType ftype = SegFrameType::kData;
-      std::span<const uint8_t> inner{};
-      std::size_t wireUsed = 0;
-      if (!OpenSegmentFrame(pay.subspan(off), ftype, inner, wireUsed)) {
-        return;
-      }
-
-      const uint32_t frameEnd32 = frameSeq32 + static_cast<uint32_t>(wireUsed);
+    auto deliverFrame = [&](uint32_t frameSeq32, uint32_t frameEnd32, uint8_t rawType, Packet&& framePkt) {
       bool frameSeen = false;
       for (const auto& range : conn->OooRanges) {
         if (SeqLe(range.Begin, frameSeq32) && SeqGe(range.End, frameEnd32)) {
@@ -1204,42 +1143,118 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
           break;
         }
       }
-      if (!frameSeen) {
-        const bool wasOoo = SeqGt(frameSeq32, conn->RcvNxt);
-        if (ftype == SegFrameType::kData && !inner.empty()) {
-          Packet rxPkt = channel->AcquirePacket(inner.size());
-          std::memcpy(rxPkt.Data().data(), inner.data(), inner.size());
-          channel->DeliverInnerRx(std::move(rxPkt), wasOoo);
-        } else if (ftype == SegFrameType::kPing && inner.size() >= 8U) {
-          if (conn->DataTxReady && conn->InflightBytes < channel->_Cfg.InflightCapBytes) {
-            auto pongSeg = conn->AllocSeg();
-            const std::size_t pongLen = SealSegmentFrame(SegFrameType::kPong, inner.first(8U), pongSeg->Payload);
-            if (pongLen > 0U) {
-              pongSeg->Seq = conn->SndNxt;
-              pongSeg->Len = static_cast<uint16_t>(pongLen);
-              pongSeg->Flags = kTcpPsh | kTcpAck;
-              pongSeg->FirstTxMs = nowMs;
-              pongSeg->LastTxMs = nowMs;
-              conn->SndNxt += static_cast<uint32_t>(pongLen);
-              conn->TxRelSeq64 += pongLen;
-              conn->InflightBytes += static_cast<uint32_t>(pongLen);
-              if (conn->NextRtoDeadlineMs == 0U) {
-                conn->NextRtoDeadlineMs = nowMs + conn->CurrentRtoMs();
-              }
-              SendTcpSegment(*conn, pongSeg->Flags, pongSeg->Seq,
-                             std::span<const uint8_t>(pongSeg->Payload).first(pongSeg->Len), true);
-              conn->Unacked.push_back(std::move(pongSeg));
+      if (frameSeen) {
+        channel->ReleasePacket(std::move(framePkt));
+        return;
+      }
+      const bool wasOoo = SeqGt(frameSeq32, conn->RcvNxt);
+      const auto inner = framePkt.Data();
+      if (rawType == static_cast<uint8_t>(SegFrameType::kData) && !inner.empty()) {
+        channel->DeliverInnerRx(std::move(framePkt), wasOoo);
+        return;
+      }
+      if (rawType == static_cast<uint8_t>(SegFrameType::kPing) && inner.size() >= 8U) {
+        if (conn->DataTxReady && conn->InflightBytes < channel->_Cfg.InflightCapBytes) {
+          auto pongSeg = conn->AllocSeg();
+          const std::size_t pongLen = conn->TxAead.SealFakeTcpFrame(
+              conn->TxRelSeq64, static_cast<uint8_t>(SegFrameType::kPong), inner.first(8U), pongSeg->Payload);
+          if (pongLen > 0U) {
+            pongSeg->Seq = conn->SndNxt;
+            pongSeg->Len = static_cast<uint16_t>(pongLen);
+            pongSeg->Flags = kTcpPsh | kTcpAck;
+            pongSeg->FirstTxMs = nowMs;
+            pongSeg->LastTxMs = nowMs;
+            conn->SndNxt += static_cast<uint32_t>(pongLen);
+            conn->TxRelSeq64 += pongLen;
+            conn->InflightBytes += static_cast<uint32_t>(pongLen);
+            if (conn->NextRtoDeadlineMs == 0U) {
+              conn->NextRtoDeadlineMs = nowMs + conn->CurrentRtoMs();
             }
-          }
-        } else if (ftype == SegFrameType::kPong && inner.size() >= 8U) {
-          const uint64_t sentNs = ReadU64BE(inner.first(8U));
-          const uint64_t curNs = MonoNanos();
-          if (curNs >= sentNs) {
-            conn->UpdateRttSample((curNs - sentNs) / 1000000ULL, nowMs);
+            SendTcpSegment(*conn, pongSeg->Flags, pongSeg->Seq,
+                           std::span<const uint8_t>(pongSeg->Payload).first(pongSeg->Len), true);
+            conn->Unacked.push_back(std::move(pongSeg));
           }
         }
+      } else if (rawType == static_cast<uint8_t>(SegFrameType::kPong) && inner.size() >= 8U) {
+        const uint64_t sentNs = ReadU64BE(inner.first(8U));
+        const uint64_t curNs = MonoNanos();
+        if (curNs >= sentNs) {
+          conn->UpdateRttSample((curNs - sentNs) / 1000000ULL, nowMs);
+        }
       }
-      off += wireUsed;
+      channel->ReleasePacket(std::move(framePkt));
+    };
+
+    const auto diff0 = static_cast<int32_t>(segSeq - conn->RcvNxt);
+    if (diff0 < 0) {
+      return;
+    }
+    Packet firstPkt = channel->AcquirePacket(Packet::kCapacity);
+    uint8_t firstType = 0;
+    std::size_t firstInnerLen = 0;
+    std::size_t firstWireUsed = 0;
+    if (!conn->RxAead.OpenFakeTcpFrame(conn->RxContigRel64 + static_cast<uint64_t>(diff0), pay, firstType,
+                                       firstPkt.Data(), firstInnerLen, firstWireUsed) ||
+        firstWireUsed == 0U) {
+      channel->ReleasePacket(std::move(firstPkt));
+      BOOST_LOG_TRIVIAL(warning) << GetName() << " FakeTcp OpenFakeTcpFrame failed at seq=" << segSeq;
+      return;
+    }
+    firstPkt._Length = firstInnerLen;
+
+    if (firstWireUsed == pay.size()) {
+      deliverFrame(segSeq, segSeq + static_cast<uint32_t>(firstWireUsed), firstType, std::move(firstPkt));
+    } else {
+      struct DecodedSegFrame {
+        uint32_t FrameSeq32 = 0;
+        uint32_t FrameEnd32 = 0;
+        uint8_t RawType = 0;
+        Packet Inner;
+      };
+      std::vector<DecodedSegFrame> decodedFrames;
+      decodedFrames.reserve(4U);
+      decodedFrames.push_back(DecodedSegFrame{
+          .FrameSeq32 = segSeq,
+          .FrameEnd32 = segSeq + static_cast<uint32_t>(firstWireUsed),
+          .RawType = firstType,
+          .Inner = std::move(firstPkt),
+      });
+      std::size_t off = firstWireUsed;
+      while (off < pay.size()) {
+        const uint32_t frameSeq32 = segSeq + static_cast<uint32_t>(off);
+        const auto diffFromRcv = static_cast<int32_t>(frameSeq32 - conn->RcvNxt);
+        if (diffFromRcv < 0) {
+          for (auto& df : decodedFrames) {
+            channel->ReleasePacket(std::move(df.Inner));
+          }
+          return;
+        }
+        Packet framePkt = channel->AcquirePacket(Packet::kCapacity);
+        uint8_t rawType = 0;
+        std::size_t innerLen = 0;
+        std::size_t wireUsed = 0;
+        if (!conn->RxAead.OpenFakeTcpFrame(conn->RxContigRel64 + static_cast<uint64_t>(diffFromRcv), pay.subspan(off),
+                                           rawType, framePkt.Data(), innerLen, wireUsed) ||
+            wireUsed == 0U) {
+          channel->ReleasePacket(std::move(framePkt));
+          for (auto& df : decodedFrames) {
+            channel->ReleasePacket(std::move(df.Inner));
+          }
+          BOOST_LOG_TRIVIAL(warning) << GetName() << " FakeTcp OpenFakeTcpFrame failed at seq=" << frameSeq32;
+          return;
+        }
+        framePkt._Length = innerLen;
+        decodedFrames.push_back(DecodedSegFrame{
+            .FrameSeq32 = frameSeq32,
+            .FrameEnd32 = frameSeq32 + static_cast<uint32_t>(wireUsed),
+            .RawType = rawType,
+            .Inner = std::move(framePkt),
+        });
+        off += wireUsed;
+      }
+      for (auto& frame : decodedFrames) {
+        deliverFrame(frame.FrameSeq32, frame.FrameEnd32, frame.RawType, std::move(frame.Inner));
+      }
     }
 
     // Merge [segSeq, segEnd) into sorted disjoint OooRanges & advance contiguous RcvNxt
@@ -1741,7 +1756,8 @@ auto FakeTcp::Channel::TryTransmitOne(std::span<const uint8_t> pkt, std::span<Co
                                       bool& blockedByTokens, double& deficitOut) -> bool {
   blockedByTokens = false;
   deficitOut = 0.0;
-  const std::size_t estWire = kFrameHeaderLen + pkt.size() + 52U;
+  const std::size_t tagExtra = (_Parent._Cfg.Cipher == TransportCipher::kNone) ? 0U : kPoly1305TagSize;
+  const std::size_t estWire = kFrameHeaderLen + pkt.size() + tagExtra + 52U;
   if (_TokensBytes < static_cast<double>(estWire)) {
     blockedByTokens = true;
     deficitOut = static_cast<double>(estWire) - _TokensBytes;
@@ -1754,7 +1770,8 @@ auto FakeTcp::Channel::TryTransmitOne(std::span<const uint8_t> pkt, std::span<Co
   }
 
   auto seg = best->AllocSeg();
-  const std::size_t segLen = SealSegmentFrame(SegFrameType::kData, pkt, seg->Payload);
+  const std::size_t segLen =
+      best->TxAead.SealFakeTcpFrame(best->TxRelSeq64, static_cast<uint8_t>(SegFrameType::kData), pkt, seg->Payload);
   if (segLen == 0U) {
     return false;
   }
@@ -1881,7 +1898,8 @@ void FakeTcp::Channel::OnConnTick(uint64_t nowMs) {
         std::array<uint8_t, 8> tsBuf{};
         TcpPoolProto::WriteU64BE(tsBuf, TcpPoolProto::MonoNanos());
         auto pingSeg = conn->AllocSeg();
-        const std::size_t wireLen = SealSegmentFrame(SegFrameType::kPing, tsBuf, pingSeg->Payload);
+        const std::size_t wireLen = conn->TxAead.SealFakeTcpFrame(
+            conn->TxRelSeq64, static_cast<uint8_t>(SegFrameType::kPing), tsBuf, pingSeg->Payload);
         if (wireLen > 0U) {
           pingSeg->Seq = conn->SndNxt;
           pingSeg->Len = static_cast<uint16_t>(wireLen);
@@ -1922,9 +1940,11 @@ auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> boo
   if (payload.empty()) {
     return true;
   }
-  if (payload.size() > kMaxInnerPayloadLen) {
+  const std::size_t tagExtra = (_Parent._Cfg.Cipher == TransportCipher::kNone) ? 0U : kPoly1305TagSize;
+  const std::size_t maxInner = kMaxInnerPayloadLen - tagExtra;
+  if (payload.size() > maxInner) {
     BOOST_LOG_TRIVIAL(warning) << GetName() << " dropping oversized inner packet (" << payload.size() << " > "
-                               << kMaxInnerPayloadLen << ")";
+                               << maxInner << ")";
     return true;
   }
 

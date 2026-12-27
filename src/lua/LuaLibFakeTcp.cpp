@@ -89,6 +89,12 @@ auto ParseFakeTcpConfig(lua_State* lua, int idx) -> FakeTcpConfig {
       static_cast<std::size_t>(ReadOptUint32(lua, idx, "max_server_conns", static_cast<uint32_t>(cfg.MaxServerConns)));
   cfg.HandshakeTimeoutMs = ReadOptUint32(lua, idx, "handshake_timeout_ms", cfg.HandshakeTimeoutMs);
   cfg.VerifyChecksum = ReadOptBool(lua, idx, "verify_checksum", cfg.VerifyChecksum);
+  lua_getfield(lua, idx, "cipher");
+  if (!lua_isnil(lua, -1)) {
+    cfg.Cipher = ParseTransportCipher(luaL_checkstring(lua, -1));
+  }
+  lua_pop(lua, 1);
+  cfg.ObfuscateLength = ReadOptBool(lua, idx, "obfuscate_length", cfg.ObfuscateLength);
   return cfg;
 }
 
