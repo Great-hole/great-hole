@@ -12,8 +12,10 @@ This document describes the internal architecture of the Lua scripting host, cor
   - **Rule**: No C++ binding body wrapped in `SafeCall<Fn>` or `SafeYield<Fn>` (nor `LuaSafeUserData::Get` / `Gc`) may call any `longjmp`-raising Lua API on argument/type validation failures. All validation must use the `Safe*` helpers in `LuaLibCommon.hpp` (or throw C++ exceptions directly).
   - Synchronous C++ bindings are wrapped in `SafeCall<Fn>` and asynchronous bindings (anything that `co_await`s OmniFiber operations such as `Start()`, `Stop()`, `AttachEndpoint()`, `Drain()`) are wrapped in `SafeYield<Fn>`.
   - Inside `SafeCall` / `SafeYield`, `catch (std::exception const& e)` (and `catch (...)`) pushes the error string onto the Lua stack with `lua_pushstring` (avoiding `luaL_error` format-string hazards), sets a `bool hasError = true` flag, and exits the `try`/`catch` block so the caught exception object is destroyed cleanly before invoking `return lua_error(L);`.
-  - Inside `SafeYield<Fn>`, `Fn` calls `interface.Schedule([capture...](lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> { ... })` and `SafeYield` returns `lua_yield(L, 0)` after exiting the `try`/`catch` block.
-  - `LuaEngine::RunLoop` catches `LUA_YIELD`, `co_await`s `_Interface.Resume(co, nres)` on the OmniFiber scheduler, and resumes the Lua coroutine with the returned result count.
+  - Inside `SafeYield<Fn>`, `Fn` calls `interface.Schedule([capture...](lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> { ... })` and `SafeYield` returns `lua_yieldk(L, 0, 0, SafeYieldContinue)` after exiting the `try`/`catch` block.
+  - `LuaEngine::RunLoop` catches `LUA_YIELD` and wraps `co_await _Interface.Resume(co, nres)` in `try`/`catch`:
+    - On success, it pushes `nargs` and `true` onto `co` and calls `lua_resume(..., nargs + 2, &nres)`. `SafeYieldContinue` pops the flag and `nargs` and returns `nargs`.
+    - On C++ exception, it pushes `e.what()` and `false` onto `co` and calls `lua_resume(..., 2, &nres)`. `SafeYieldContinue` pops `false` and calls `lua_error(L)` with no live C++ objects on the stack, allowing Lua 5.2+ yieldable `pcall` (such as `graph:connect` rollback) to catch async C++ errors cleanly.
 
 ---
 

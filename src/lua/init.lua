@@ -36,7 +36,11 @@ if graph_methods then
   function graph_methods:connect_one_way(src, dst, opts)
     opts = opts or {}
     local src_node = ensure_endpoint_node(src, opts.name)
-    local target = hole.chain(opts.filters, dst, {
+    local dst_target = dst
+    if hole.is_endpoint(dst) then
+      dst_target = hole.endpoint_node(dst, opts.dst_name)
+    end
+    local target = hole.chain(opts.filters, dst_target, {
       name = opts.filter_name or (src_node:name() .. "->filter"),
       reverse = opts.reverse or false,
     })

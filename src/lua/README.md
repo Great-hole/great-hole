@@ -50,6 +50,7 @@ Single-caller adapter around an `Endpoint` (no internal mutex or queue).
 - `ep_node:sink()` -> `PipelineNode` (output sink for writing into the endpoint)
 - `ep_node:name()` -> `string`
 - `ep_node:stats()` -> `{ forward_bytes, backward_bytes, forward_packets, backward_packets }`
+- `hole.is_endpoint(value)` -> `boolean`
 - `hole.is_endpoint_node(value)` -> `boolean`
 
 #### `hole.filter_node(name, filters, next_node [, reverse])` -> `PipelineNode`
@@ -78,8 +79,8 @@ Creates a bidirectional link between two endpoints (or existing `EndpointNode`s)
 - `opts`: `{ filters = { ... }, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`
-Attaches a unidirectional path `src -> [filters] -> dst`.
-- `opts`: `{ filters = { ... }, reverse = boolean, name = string, filter_name = string }`
+Attaches a unidirectional path `src -> [filters] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.
+- `opts`: `{ filters = { ... }, reverse = boolean, name = string, dst_name = string, filter_name = string }`
 
 ---
 

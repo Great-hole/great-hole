@@ -153,6 +153,17 @@ template <int F(lua_State* L)> inline auto SafeCall(lua_State* L) -> int {
   return 0;
 }
 
+inline auto SafeYieldContinue(lua_State* L, int /*status*/, lua_KContext /*ctx*/) -> int {
+  bool ok = lua_toboolean(L, -1) != 0;
+  lua_pop(L, 1);
+  if (!ok) {
+    return lua_error(L);
+  }
+  auto nargs = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+  return nargs;
+}
+
 template <void F(lua_State* L)> inline auto SafeYield(lua_State* L) -> int {
   bool hasError = false;
   try {
@@ -167,7 +178,7 @@ template <void F(lua_State* L)> inline auto SafeYield(lua_State* L) -> int {
   if (hasError) {
     return lua_error(L);
   }
-  return lua_yield(L, 0);
+  return lua_yieldk(L, 0, 0, SafeYieldContinue);
 }
 
 inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {

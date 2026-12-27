@@ -1,0 +1,7 @@
+include(GoogleTest)
+
+add_executable(lua_pipeline_graph_test TestLuaPipelineGraph.cpp)
+target_link_libraries(lua_pipeline_graph_test PRIVATE great-hole-lua-asan GTest::gtest_main)
+target_compile_options(lua_pipeline_graph_test PRIVATE -fsanitize=address)
+target_link_options(lua_pipeline_graph_test PRIVATE -fsanitize=address)
+gtest_discover_tests(lua_pipeline_graph_test)

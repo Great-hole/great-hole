@@ -51,6 +51,11 @@ static auto TunNew(lua_State* L) -> int {
   return 1;
 }
 
+auto IsEndpoint(lua_State* L) -> int {
+  lua_pushboolean(L, LuaEndpoint::TryGet(L, 1) != nullptr || LuaTun::TryGet(L, 1) != nullptr);
+  return 1;
+}
+
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint> {
   if (auto* ep = LuaEndpoint::TryGet(L, index)) {
     return *ep;
@@ -65,6 +70,9 @@ void RegisterEndpoint(lua_State* L, LuaInterface& interface) {
   lua_pushlightuserdata(L, &interface);
   lua_pushcclosure(L, SafeCall<TunNew>, 1);
   lua_setfield(L, -2, "tun");
+
+  lua_pushcfunction(L, SafeCall<IsEndpoint>);
+  lua_setfield(L, -2, "is_endpoint");
 
   luaL_newmetatable(L, LuaEndpoint::GetTypeTag());
   lua_pushvalue(L, -1);

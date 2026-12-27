@@ -1,5 +1,9 @@
 #pragma once
 
+#include <memory>
+#include <string>
+#include <string_view>
+
 #include <boost/asio/any_io_executor.hpp>
 #include <lua.hpp>
 
@@ -16,11 +20,13 @@ public:
   }
 
   auto DoFile(const std::string& filename) -> Omni::Fiber::Coroutine<void>;
+  auto DoString(std::string_view code, const std::string& chunkName = "chunk") -> Omni::Fiber::Coroutine<void>;
 
 private:
   LuaInterface _Interface;
   std::unique_ptr<lua_State, void (*)(lua_State* L)> _LuaState;
 
+  auto InitThread() -> Omni::Fiber::Coroutine<lua_State*>;
   auto RunLoop(lua_State* co) -> Omni::Fiber::Coroutine<void>;
 };
 

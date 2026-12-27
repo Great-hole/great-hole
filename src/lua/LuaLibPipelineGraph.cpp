@@ -333,7 +333,7 @@ const auto kFanInNodeMetatable = std::to_array<const struct luaL_Reg>({
 
 auto FanOutNodeNew(lua_State* L) -> int {
   std::string name = SafeCheckString(L, 1);
-  bool isolateSecondaryErrors = lua_gettop(L) >= 2 ? (lua_toboolean(L, 2) != 0) : true;
+  bool isolateSecondaryErrors = (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) ? (lua_toboolean(L, 2) != 0) : true;
 
   LuaFanOutNode::MakeShared(L, std::move(name), isolateSecondaryErrors);
   luaL_getmetatable(L, LuaFanOutNode::GetTypeTag());

@@ -18,9 +18,10 @@ foreach(suffix "" "-asan")
     continue()
   endif()
 
+  set(target_lib "great-hole-lua${suffix}")
   set(target_exe "great-hole${suffix}")
 
-  add_executable(${target_exe}
+  add_library(${target_lib} STATIC
     ${INIT_LUA_OBJ}
     LuaEngine.cpp
     LuaInterface.cpp
@@ -33,13 +34,12 @@ foreach(suffix "" "-asan")
     LuaLibUdpMux.cpp
     LuaLibTunSplitIp.cpp
     LuaLibVpnServer.cpp
-    main.cpp
   )
 
-  target_link_libraries(${target_exe} PRIVATE
+  target_include_directories(${target_lib} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+  target_link_libraries(${target_lib} PUBLIC
     Boost::log
-    Boost::program_options
-    Boost::filesystem
     Boost::thread
     PkgConfig::LUA
     omni-fiber${suffix}
@@ -48,7 +48,17 @@ foreach(suffix "" "-asan")
     great-hole-application${suffix}
   )
 
+  add_executable(${target_exe} main.cpp)
+
+  target_link_libraries(${target_exe} PRIVATE
+    ${target_lib}
+    Boost::program_options
+    Boost::filesystem
+  )
+
   if(suffix STREQUAL "-asan")
+    target_compile_options(${target_lib} PRIVATE -fsanitize=address)
+    target_link_options(${target_lib} PRIVATE -fsanitize=address)
     target_compile_options(${target_exe} PRIVATE -fsanitize=address)
     target_link_options(${target_exe} PRIVATE -fsanitize=address)
   endif()
@@ -56,3 +66,7 @@ foreach(suffix "" "-asan")
   include(GNUInstallDirs)
   install(TARGETS ${target_exe} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endforeach()
+
+if(BUILD_TESTING)
+  add_subdirectory(tests)
+endif()

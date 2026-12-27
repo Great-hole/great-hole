@@ -87,6 +87,8 @@ private:
   std::shared_ptr<UdpDynMux> _UdpDynMux;
   std::vector<std::shared_ptr<Filter>> _Filters;
   std::shared_ptr<PipelineGraph> _Graph;
+
+  std::map<UdpDynMux::PskType, std::shared_ptr<Endpoint>> _Endpoints;
 };
 
 } // namespace gh
