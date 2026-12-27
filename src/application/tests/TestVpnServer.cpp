@@ -188,9 +188,11 @@ TEST(VpnServerTest, EndToEndBidirectionalRouting) {
     co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
 
     auto serverSnapshot = vpnServer->GetPipelineGraph();
-    ASSERT_TRUE(serverSnapshot.has_value());
-    EXPECT_EQ(serverSnapshot->Workers.size(), 2U);
-    EXPECT_EQ(serverSnapshot->Edges.size(), 2U);
+    EXPECT_TRUE(serverSnapshot.has_value());
+    if (serverSnapshot.has_value()) {
+      EXPECT_EQ(serverSnapshot->Workers.size(), 2U);
+      EXPECT_EQ(serverSnapshot->Edges.size(), 2U);
+    }
 
     boost::asio::posix::stream_descriptor clientStack(io.get_executor(), fdsClient[1]);
     boost::asio::posix::stream_descriptor serverStack(io.get_executor(), fdsServer[1]);

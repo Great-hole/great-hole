@@ -65,7 +65,7 @@ auto ParseFilterList(lua_State* L, int index) -> std::vector<std::shared_ptr<Fil
   if (lua_isnil(L, index)) {
     return {};
   }
-  luaL_checktype(L, index, LUA_TTABLE);
+  SafeCheckType(L, index, LUA_TTABLE);
   std::vector<std::shared_ptr<Filter>> filters;
   auto len = lua_rawlen(L, index);
   filters.reserve(len);
@@ -83,7 +83,7 @@ auto ParseFilterList(lua_State* L, int index) -> std::vector<std::shared_ptr<Fil
 auto GraphNew(lua_State* L) -> int {
   std::string name = "LuaPipelineGraph";
   if (lua_gettop(L) >= 1 && !lua_isnil(L, 1)) {
-    name = luaL_checkstring(L, 1);
+    name = SafeCheckString(L, 1);
   }
 
   LuaPipelineGraph::MakeShared(L, std::move(name));
@@ -194,7 +194,7 @@ auto EndpointNodeNew(lua_State* L) -> int {
   auto endpoint = CheckLuaEndpoint(L, 1);
   std::string name;
   if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
-    name = luaL_checkstring(L, 2);
+    name = SafeCheckString(L, 2);
   }
 
   LuaEndpointNode::MakeShared(L, std::move(endpoint), std::move(name));
@@ -265,7 +265,7 @@ auto FilterNodeNew(lua_State* L) -> int {
   if (lua_gettop(L) < 3) {
     throw std::runtime_error("filter_node: expected (name, filters, next_node [, reverse])");
   }
-  std::string name = luaL_checkstring(L, 1);
+  std::string name = SafeCheckString(L, 1);
   auto filters = ParseFilterList(L, 2);
   std::shared_ptr<PipelineNode> next;
   if (!lua_isnil(L, 3)) {
@@ -282,7 +282,7 @@ auto FilterNodeNew(lua_State* L) -> int {
 // --- FanInNode ---
 
 auto FanInNodeNew(lua_State* L) -> int {
-  std::string name = luaL_checkstring(L, 1);
+  std::string name = SafeCheckString(L, 1);
   std::shared_ptr<PipelineNode> output;
   if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
     output = CheckLuaPipelineNode(L, 2);
@@ -332,7 +332,7 @@ const auto kFanInNodeMetatable = std::to_array<const struct luaL_Reg>({
 // --- FanOutNode ---
 
 auto FanOutNodeNew(lua_State* L) -> int {
-  std::string name = luaL_checkstring(L, 1);
+  std::string name = SafeCheckString(L, 1);
   bool isolateSecondaryErrors = lua_gettop(L) >= 2 ? (lua_toboolean(L, 2) != 0) : true;
 
   LuaFanOutNode::MakeShared(L, std::move(name), isolateSecondaryErrors);
@@ -353,7 +353,7 @@ auto FanOutNodeAddTarget(lua_State* L) -> int {
 
 auto FanOutNodeRemoveTarget(lua_State* L) -> int {
   auto& fanOut = *LuaFanOutNode::Get(L, 1);
-  auto portId = static_cast<PortId>(luaL_checkinteger(L, 2));
+  auto portId = static_cast<PortId>(SafeCheckInteger(L, 2));
   fanOut->RemoveTarget(portId);
   return 0;
 }

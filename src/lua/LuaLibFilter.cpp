@@ -1,5 +1,6 @@
 #include "LuaLibCommon.hpp"
 
+#include <stdexcept>
 #include <vector>
 
 #include "FilterXor.hpp"
@@ -11,13 +12,13 @@ static const struct luaL_Reg kFilterMetatable[] = {{"__gc", SafeCall<LuaFilter::
 static auto FilterXorNew(lua_State* L) -> int {
   auto c = lua_gettop(L);
   if (c != 1) {
-    return luaL_error(L, "filter_xor: not enough arguments");
+    throw std::runtime_error("filter_xor: not enough arguments");
   }
 
   size_t len = 0;
   auto s = lua_tolstring(L, 1, &len);
   if (len < 32 || s == nullptr) {
-    return luaL_error(L, "filter_xor: malformed xor key");
+    throw std::runtime_error("filter_xor: malformed xor key");
   }
 
   LuaFilter::MakeShared<FilterXor>(L, std::vector<char>(s, s + len));

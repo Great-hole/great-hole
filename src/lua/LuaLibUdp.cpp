@@ -24,11 +24,11 @@ static void UdpCreateChannel(lua_State* L) {
 
   std::shared_ptr<ResolverEndpoint> resolver;
   if (top == 2) {
-    auto input = luaL_checkstring(L, 2);
+    auto input = SafeCheckString(L, 2);
     resolver = FindResolverEndpoint(input, u->GetResolveFor());
   } else {
-    auto host = luaL_checkstring(L, 2);
-    luaL_checkany(L, 3);
+    auto host = SafeCheckString(L, 2);
+    SafeCheckAny(L, 3);
     auto port = lua_tostring(L, 3);
     if (!port) {
       throw std::runtime_error("udp_create_channel: port must be a number or a string");

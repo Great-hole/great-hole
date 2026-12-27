@@ -1,8 +1,11 @@
 #pragma once
 
+#include <memory>
+#include <stdexcept>
+#include <string>
+
 #include <boost/asio.hpp>
 #include <lua.hpp>
-#include <memory>
 
 #include "LuaInterface.hpp"
 
@@ -20,11 +23,75 @@ template <size_t N> struct FixedString {
   }
 };
 
+inline auto FormatLuaArgError(lua_State* L, int index, const char* expected) -> std::string {
+  if (index > 0) {
+    return std::string("bad argument #") + std::to_string(index) + " (" + expected + " expected, got " +
+           luaL_typename(L, index) + ")";
+  }
+  return std::string("bad value (") + expected + " expected, got " + luaL_typename(L, index) + ")";
+}
+
+inline void SafeCheckType(lua_State* L, int index, int expectedType) {
+  if (lua_type(L, index) != expectedType) {
+    throw std::runtime_error(FormatLuaArgError(L, index, lua_typename(L, expectedType)));
+  }
+}
+
+inline void SafeCheckAny(lua_State* L, int index) {
+  if (lua_type(L, index) == LUA_TNONE) {
+    if (index > 0) {
+      throw std::runtime_error(std::string("bad argument #") + std::to_string(index) + " (value expected)");
+    }
+    throw std::runtime_error("bad value (value expected)");
+  }
+}
+
+inline auto SafeCheckLString(lua_State* L, int index, size_t* len) -> const char* {
+  if (lua_isstring(L, index) == 0) {
+    throw std::runtime_error(FormatLuaArgError(L, index, "string"));
+  }
+  const char* str = lua_tolstring(L, index, len);
+  if (str == nullptr) {
+    throw std::runtime_error(FormatLuaArgError(L, index, "string"));
+  }
+  return str;
+}
+
+inline auto SafeCheckString(lua_State* L, int index) -> const char* {
+  return SafeCheckLString(L, index, nullptr);
+}
+
+inline auto SafeCheckInteger(lua_State* L, int index) -> lua_Integer {
+  int isNum = 0;
+  lua_Integer val = lua_tointegerx(L, index, &isNum);
+  if (isNum == 0) {
+    throw std::runtime_error(FormatLuaArgError(L, index, "integer"));
+  }
+  return val;
+}
+
+inline auto SafeCheckNumber(lua_State* L, int index) -> lua_Number {
+  int isNum = 0;
+  lua_Number val = lua_tonumberx(L, index, &isNum);
+  if (isNum == 0) {
+    throw std::runtime_error(FormatLuaArgError(L, index, "number"));
+  }
+  return val;
+}
+
 template <FixedString TypeTag, typename Type> class LuaSafeUserData {
 public:
   static constexpr auto GetTypeTag() -> const char* { return TypeTag.value; }
-  static auto Get(lua_State* L, int index) -> Type* { return (Type*)luaL_checkudata(L, index, TypeTag.value); }
-  static auto TryGet(lua_State* L, int index) -> Type* { return (Type*)luaL_testudata(L, index, TypeTag.value); }
+  static auto Get(lua_State* L, int index) -> Type* {
+    auto* ptr = TryGet(L, index);
+    if (ptr == nullptr) {
+      throw std::runtime_error(FormatLuaArgError(L, index, TypeTag.value));
+    }
+    return ptr;
+  }
+  static auto TryGet(lua_State* L, int index) -> Type* {
+    return static_cast<Type*>(luaL_testudata(L, index, TypeTag.value));
+  }
   template <typename... Args> static auto New(lua_State* L, Args&&... args) -> Type* {
     return new (lua_newuserdata(L, sizeof(Type))) Type(std::forward<Args>(args)...);
   }
@@ -33,7 +100,9 @@ public:
     return new (lua_newuserdata(L, sizeof(Type))) Type(std::make_shared<ElementType>(std::forward<Args>(args)...));
   }
   static auto Gc(lua_State* L) -> int {
-    Get(L, 1)->~Type();
+    if (auto* ptr = TryGet(L, 1)) {
+      ptr->~Type();
+    }
     return 0;
   }
 };
@@ -68,18 +137,35 @@ using LuaChannelNotification =
     LuaSafeUserData<"Hole.channel-notification", std::shared_ptr<UdpDynMux::ChannelNotification>>;
 
 template <int F(lua_State* L)> inline auto SafeCall(lua_State* L) -> int {
+  bool hasError = false;
   try {
     return F(L);
   } catch (std::exception const& e) {
-    return luaL_error(L, e.what());
+    lua_pushstring(L, e.what());
+    hasError = true;
+  } catch (...) {
+    lua_pushliteral(L, "unknown C++ exception");
+    hasError = true;
   }
+  if (hasError) {
+    return lua_error(L);
+  }
+  return 0;
 }
 
 template <void F(lua_State* L)> inline auto SafeYield(lua_State* L) -> int {
+  bool hasError = false;
   try {
     F(L);
   } catch (std::exception const& e) {
-    return luaL_error(L, e.what());
+    lua_pushstring(L, e.what());
+    hasError = true;
+  } catch (...) {
+    lua_pushliteral(L, "unknown C++ exception");
+    hasError = true;
+  }
+  if (hasError) {
+    return lua_error(L);
   }
   return lua_yield(L, 0);
 }

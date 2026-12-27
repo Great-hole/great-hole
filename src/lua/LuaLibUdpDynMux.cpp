@@ -27,7 +27,7 @@ static void UdpDynMuxCreateChannel(lua_State* L) {
   }
 
   size_t len = 0;
-  auto s = luaL_checklstring(L, 2, &len);
+  auto s = SafeCheckLString(L, 2, &len);
   if (len != 16) {
     throw std::runtime_error("udp_dyn_mux_create_channel: psk must be exactly 16 bytes");
   }
@@ -39,11 +39,11 @@ static void UdpDynMuxCreateChannel(lua_State* L) {
 
   std::shared_ptr<ResolverEndpoint> resolver = nullptr;
   if (top == 3) {
-    auto input = luaL_checkstring(L, 3);
+    auto input = SafeCheckString(L, 3);
     resolver = FindResolverEndpoint(input, udp->GetResolveFor());
   } else if (top == 4) {
-    auto host = luaL_checkstring(L, 3);
-    luaL_checkany(L, 4);
+    auto host = SafeCheckString(L, 3);
+    SafeCheckAny(L, 4);
     auto port = lua_tostring(L, 4);
     if (!port) {
       throw std::runtime_error("udp_dyn_mux_create_channel: port must be a number or a string");
@@ -126,7 +126,7 @@ static auto UdpDynMuxNew(lua_State* L) -> int {
 
   auto top = lua_gettop(L);
   if (top == 1) {
-    port = (int)luaL_checknumber(L, 1);
+    port = static_cast<int>(SafeCheckNumber(L, 1));
   } else if (top > 1) {
     throw std::runtime_error("udp_dyn_mux: too many arguments");
   }

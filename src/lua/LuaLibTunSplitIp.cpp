@@ -35,12 +35,12 @@ static void TunSplitIpCreateChannel(lua_State* L) {
   auto& tun = *LuaTunSplitIp::Get(L, 1);
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
 
-  luaL_checktype(L, 2, LUA_TTABLE);
+  SafeCheckType(L, 2, LUA_TTABLE);
   std::vector<boost::asio::ip::address_v6> ips;
   auto len = lua_rawlen(L, 2);
   for (unsigned int i = 1; i <= len; ++i) {
     lua_rawgeti(L, 2, i);
-    auto ipStr = luaL_checkstring(L, -1);
+    auto ipStr = SafeCheckString(L, -1);
     ips.push_back(GetAddress(ipStr));
     lua_pop(L, 1);
   }

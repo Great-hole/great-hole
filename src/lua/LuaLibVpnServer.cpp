@@ -13,7 +13,7 @@ static auto VpnServerNew(lua_State* L) -> int {
 
   std::vector<std::shared_ptr<Filter>> filters;
   if (lua_gettop(L) >= 3) {
-    luaL_checktype(L, 3, LUA_TTABLE);
+    SafeCheckType(L, 3, LUA_TTABLE);
     auto tableLen = lua_rawlen(L, 3);
     for (unsigned int i = 1; i <= tableLen; ++i) {
       lua_rawgeti(L, 3, i);
@@ -32,19 +32,19 @@ static auto VpnServerNew(lua_State* L) -> int {
 static void VpnServerRegisterPeer(lua_State* L) {
   auto& srv = *LuaVpnServer::Get(L, 1);
   size_t len = 0;
-  auto pskStr = luaL_checklstring(L, 2, &len);
+  auto pskStr = SafeCheckLString(L, 2, &len);
   if (len != 16) {
     throw std::runtime_error("vpn_server register_peer: psk must be exactly 16 bytes");
   }
   UdpDynMux::PskType psk;
   std::copy_n(reinterpret_cast<const uint8_t*>(pskStr), 16, psk.begin());
 
-  luaL_checktype(L, 3, LUA_TTABLE);
+  SafeCheckType(L, 3, LUA_TTABLE);
   std::vector<boost::asio::ip::address_v6> ips;
   auto tableLen = lua_rawlen(L, 3);
   for (unsigned int i = 1; i <= tableLen; ++i) {
     lua_rawgeti(L, 3, i);
-    auto ipStr = luaL_checkstring(L, -1);
+    auto ipStr = SafeCheckString(L, -1);
     ips.push_back(GetAddress(ipStr));
     lua_pop(L, 1);
   }
@@ -60,7 +60,7 @@ static void VpnServerRegisterPeer(lua_State* L) {
 static void VpnServerUnregisterPeer(lua_State* L) {
   auto& srv = *LuaVpnServer::Get(L, 1);
   size_t len = 0;
-  auto pskStr = luaL_checklstring(L, 2, &len);
+  auto pskStr = SafeCheckLString(L, 2, &len);
   if (len != 16) {
     throw std::runtime_error("vpn_server unregister_peer: psk must be exactly 16 bytes");
   }

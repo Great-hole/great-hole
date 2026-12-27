@@ -19,17 +19,17 @@ static void UdpMuxServerCreateChannel(lua_State* L) {
     throw std::runtime_error("udp_mux_server_create_channel: invalid number of arguments");
   }
 
-  auto id = (uint8_t)luaL_checknumber(L, 2);
+  auto id = static_cast<uint8_t>(SafeCheckNumber(L, 2));
   auto& u = *LuaUdpMux::Get(L, 1);
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
 
   std::shared_ptr<ResolverEndpoint> resolver = nullptr;
   if (top == 3) {
-    auto input = luaL_checkstring(L, 3);
+    auto input = SafeCheckString(L, 3);
     resolver = FindResolverEndpoint(input, u->GetResolveFor());
   } else if (top == 4) {
-    auto host = luaL_checkstring(L, 3);
-    luaL_checkany(L, 4);
+    auto host = SafeCheckString(L, 3);
+    SafeCheckAny(L, 4);
     auto port = lua_tostring(L, 4);
     if (!port) {
       throw std::runtime_error("udp_mux_server_create_channel: port must be a number or a string");

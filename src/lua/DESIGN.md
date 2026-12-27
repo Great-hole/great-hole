@@ -7,18 +7,29 @@ This document describes the internal architecture of the Lua scripting host, cor
 ## 1. Execution & Coroutine Bridge (`LuaEngine`, `LuaInterface`)
 
 - **`LuaEngine::DoFile`** initializes a Lua thread (`lua_newthread`), opens standard libraries, registers the C++ `hole` module via `LuaOpenHole(co, _Interface)`, runs the embedded `init.lua` binary blob (`_binary_init_lua_start`..`_end` linked via `ld -r --format=binary`), and then loads and runs the user script.
-- **Async Yield/Resume Model**:
-  - Synchronous C++ bindings are wrapped in `SafeCall<Fn>` (catches `std::exception` and converts to `luaL_error`).
-  - Asynchronous C++ bindings (anything that `co_await`s OmniFiber operations such as `Start()`, `Stop()`, `AttachEndpoint()`, `Drain()`) are wrapped in `SafeYield<Fn>`.
-  - Inside `Fn`, the binding calls `interface.Schedule([capture...](lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> { ... })` and `SafeYield` immediately returns `lua_yield(L, 0)`.
+- **Async Yield/Resume Model & No-`longjmp`-in-C++ Rule**:
+  - Standard Lua C error-raising APIs (`luaL_check*`, `luaL_opt*`, `luaL_argerror`, `luaL_error`, `lua_error`) unwind via `longjmp`, which skips C++ destructors of live stack objects (`std::string`, `std::vector`, `std::shared_ptr`, `std::exception`, etc.) and causes undefined behavior / leaks.
+  - **Rule**: No C++ binding body wrapped in `SafeCall<Fn>` or `SafeYield<Fn>` (nor `LuaSafeUserData::Get` / `Gc`) may call any `longjmp`-raising Lua API on argument/type validation failures. All validation must use the `Safe*` helpers in `LuaLibCommon.hpp` (or throw C++ exceptions directly).
+  - Synchronous C++ bindings are wrapped in `SafeCall<Fn>` and asynchronous bindings (anything that `co_await`s OmniFiber operations such as `Start()`, `Stop()`, `AttachEndpoint()`, `Drain()`) are wrapped in `SafeYield<Fn>`.
+  - Inside `SafeCall` / `SafeYield`, `catch (std::exception const& e)` (and `catch (...)`) pushes the error string onto the Lua stack with `lua_pushstring` (avoiding `luaL_error` format-string hazards), sets a `bool hasError = true` flag, and exits the `try`/`catch` block so the caught exception object is destroyed cleanly before invoking `return lua_error(L);`.
+  - Inside `SafeYield<Fn>`, `Fn` calls `interface.Schedule([capture...](lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> { ... })` and `SafeYield` returns `lua_yield(L, 0)` after exiting the `try`/`catch` block.
   - `LuaEngine::RunLoop` catches `LUA_YIELD`, `co_await`s `_Interface.Resume(co, nres)` on the OmniFiber scheduler, and resumes the Lua coroutine with the returned result count.
 
 ---
 
-## 2. Type-Safe UserData (`LuaSafeUserData`)
+## 2. Type-Safe UserData (`LuaSafeUserData`) & `Safe*` Argument Validation Helpers
 
 Defined in `LuaLibCommon.hpp`:
-- `LuaSafeUserData<FixedString TypeTag, typename Type>` wraps `std::shared_ptr<T>` inside Lua full userdata with compile-time metatable tag checking (`luaL_checkudata` / `luaL_testudata`) and placement-new / explicit destructor `__gc`.
+- **Exception-Safe Argument Validation (`Safe*` helpers)**:
+  - `SafeCheckType(L, index, expectedType)` — validates via `lua_type` and throws `std::runtime_error` on mismatch.
+  - `SafeCheckAny(L, index)` — validates `lua_type != LUA_TNONE` and throws `std::runtime_error` if missing.
+  - `SafeCheckLString(L, index, len)` / `SafeCheckString(L, index)` — validates via `lua_isstring` + `lua_tolstring` and throws `std::runtime_error` on mismatch.
+  - `SafeCheckInteger(L, index)` — validates via `lua_tointegerx` and throws `std::runtime_error` on mismatch.
+  - `SafeCheckNumber(L, index)` — validates via `lua_tonumberx` and throws `std::runtime_error` on mismatch.
+- **`LuaSafeUserData<FixedString TypeTag, typename Type>`**:
+  - Wraps `std::shared_ptr<T>` inside Lua full userdata with compile-time metatable tag checking via `luaL_testudata` (`TryGet`) and placement-new / explicit destructor `__gc`.
+  - `Get(L, index)` delegates to `TryGet` and throws `std::runtime_error` on mismatch (never calls `luaL_checkudata`).
+  - `Gc(L)` guards destruction with `if (auto* ptr = TryGet(L, 1)) { ptr->~Type(); }` so invalid userdata cannot trigger a `longjmp` or null dereference.
 - Polymorphic node acceptance is handled by `CheckLuaPipelineNode(lua_State* L, int index)`, which accepts:
   - `LuaPipelineNode` (`std::shared_ptr<PipelineNode>`)
   - `LuaFanInNode` (`std::shared_ptr<FanInNode>`)
