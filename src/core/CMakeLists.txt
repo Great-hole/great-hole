@@ -16,6 +16,7 @@ foreach(suffix "" "-asan")
     AdaptiveOverhead.cpp
     BackoffTimer.cpp
     Endpoint.cpp
+    WinDivertFakeTcpFilter.cpp
     EndpointNode.cpp
     FecNodes.cpp
     Filter.cpp
@@ -38,6 +39,7 @@ foreach(suffix "" "-asan")
   if(WIN32)
     list(APPEND core_sources
       windows/EndpointWinDivert.cpp
+      windows/EndpointWinDivertFakeTcpCarrier.cpp
       windows/PcapNgWriter.cpp
     )
   else()
@@ -65,7 +67,7 @@ foreach(suffix "" "-asan")
   )
 
   if(WIN32)
-    target_link_libraries(${target_core} PUBLIC windivert_lib)
+    target_link_libraries(${target_core} PUBLIC windivert_lib iphlpapi ws2_32)
   endif()
 
   if(Boost_PROCESS_FOUND)

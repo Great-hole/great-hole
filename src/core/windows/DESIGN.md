@@ -105,3 +105,10 @@ Since standard Windows Named Pipes only carry raw stream data, the `FakeWinDiver
 - **Asynchronous Reads**: When a read is pending, the controller copies the test address to the application's `WINDIVERT_ADDRESS` buffer _before_ writing the packet data to the server pipe. When the read completes, the application sees the populated address.
 - **Synchronous Reads**: If data is written while no read is pending, the address is buffered in a FIFO queue. When `WinDivertRecvEx` is called later, it pops the address synchronously alongside the `ReadFile`.
 - **Cancellation**: Non-pending / cancelled operations are pruned from the tracking registry by inspecting `overlapped->Internal != STATUS_PENDING` (`0x103`).
+
+## Outer L3 `FakeTcp` Carrier (`WinDivertFakeTcpCarrier`)
+
+Unlike `gh::WinDivert` (which intercepts inner outbound application traffic and injects inbound tunnel responses onto the host stack), `WinDivertFakeTcpCarrier` provides the opposite outer-wire L3 carrier semantics required by `FakeTcp`:
+
+1. **Inbound Capture & Swallow (`Read`)**: Filters `inbound and !impostor and ip and tcp` scoped to `LocalPortMin..LocalPortMax` (and optional `RemoteIp`/`RemotePort`) at priority `-500`. Matching outer TCP segments are consumed directly by `FakeTcp` without re-injection, preventing the Windows kernel from generating `RST` responses for unowned ports. Any non-matching packet is transparently re-injected as defense-in-depth.
+2. **Outbound Physical Egress (`Write`)**: Validates the IPv4+TCP header (`ExtractOutboundIpv4TcpDestination`), resolves `IfIdx` via `ExplicitInterfaceIndex` or a 10-second cached `GetBestInterfaceEx` lookup, recalculates checksums via `WinDivertHelperCalcChecksums`, and calls `WinDivertSendEx` with `Outbound = 1, Impostor = 1` so `gh::WinDivert`'s `!impostor` inner filter never re-captures outer tunnel traffic.
