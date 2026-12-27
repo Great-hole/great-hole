@@ -14,7 +14,6 @@ foreach(suffix "" "-asan")
 
   set(core_sources
     BackoffTimer.cpp
-    Pipeline.cpp
     Endpoint.cpp
     EndpointNode.cpp
     Filter.cpp

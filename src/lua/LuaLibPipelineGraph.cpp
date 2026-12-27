@@ -1,0 +1,442 @@
+#include "LuaLibCommon.hpp"
+
+#include <array>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "Endpoint.hpp"
+#include "EndpointNode.hpp"
+#include "ErrorCode.hpp"
+#include "Filter.hpp"
+#include "PipelineGraph.hpp"
+#include "PipelineNode.hpp"
+#include "PipelineRoutingNodes.hpp"
+
+namespace gh {
+
+void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot) {
+  lua_createtable(L, 0, 2);
+
+  lua_createtable(L, static_cast<int>(snapshot.Workers.size()), 0);
+  for (std::size_t idx = 0; idx < snapshot.Workers.size(); ++idx) {
+    lua_pushlstring(L, snapshot.Workers[idx].data(), snapshot.Workers[idx].size());
+    lua_rawseti(L, -2, static_cast<lua_Integer>(idx + 1));
+  }
+  lua_setfield(L, -2, "workers");
+
+  lua_createtable(L, static_cast<int>(snapshot.Edges.size()), 0);
+  for (std::size_t idx = 0; idx < snapshot.Edges.size(); ++idx) {
+    lua_createtable(L, 0, 2);
+    lua_pushlstring(L, snapshot.Edges[idx].From.data(), snapshot.Edges[idx].From.size());
+    lua_setfield(L, -2, "from");
+    lua_pushlstring(L, snapshot.Edges[idx].To.data(), snapshot.Edges[idx].To.size());
+    lua_setfield(L, -2, "to");
+    lua_rawseti(L, -2, static_cast<lua_Integer>(idx + 1));
+  }
+  lua_setfield(L, -2, "edges");
+}
+
+auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineNode> {
+  if (auto* node = LuaPipelineNode::TryGet(L, index)) {
+    return *node;
+  }
+  if (auto* fanIn = LuaFanInNode::TryGet(L, index)) {
+    return *fanIn;
+  }
+  if (auto* fanOut = LuaFanOutNode::TryGet(L, index)) {
+    return *fanOut;
+  }
+  if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
+    return (*epNode)->GetOutputSink();
+  }
+  throw std::runtime_error("expected pipeline node or endpoint node");
+}
+
+namespace {
+
+auto ParseFilterList(lua_State* L, int index) -> std::vector<std::shared_ptr<Filter>> {
+  if (auto* single = LuaFilter::TryGet(L, index)) {
+    return {*single};
+  }
+  if (lua_isnil(L, index)) {
+    return {};
+  }
+  luaL_checktype(L, index, LUA_TTABLE);
+  std::vector<std::shared_ptr<Filter>> filters;
+  auto len = lua_rawlen(L, index);
+  filters.reserve(len);
+  for (lua_Unsigned idx = 1; idx <= len; ++idx) {
+    lua_rawgeti(L, index, static_cast<lua_Integer>(idx));
+    auto& filter = *LuaFilter::Get(L, -1);
+    filters.push_back(filter);
+    lua_pop(L, 1);
+  }
+  return filters;
+}
+
+// --- PipelineGraph ---
+
+auto GraphNew(lua_State* L) -> int {
+  std::string name = "LuaPipelineGraph";
+  if (lua_gettop(L) >= 1 && !lua_isnil(L, 1)) {
+    name = luaL_checkstring(L, 1);
+  }
+
+  LuaPipelineGraph::MakeShared(L, std::move(name));
+  luaL_getmetatable(L, LuaPipelineGraph::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+void GraphStart(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->Start();
+    if (err) {
+      throw std::system_error(err, "graph start error");
+    }
+    co_return 0;
+  });
+}
+
+void GraphStop(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    co_await graph->Stop();
+    co_return 0;
+  });
+}
+
+void GraphAttach(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& epNode = *LuaEndpointNode::Get(L, 2);
+  std::shared_ptr<PipelineNode> target;
+  if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+    target = CheckLuaPipelineNode(L, 3);
+  }
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, epNode, target = std::move(target)](this auto self, lua_State* /*L*/,
+                                                                 int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
+    if (err) {
+      throw std::system_error(err, "graph attach error");
+    }
+    co_return 0;
+  });
+}
+
+void GraphDetach(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& epNode = *LuaEndpointNode::Get(L, 2);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, epNode](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->DetachEndpoint(epNode);
+    if (err) {
+      throw std::system_error(err, "graph detach error");
+    }
+    co_return 0;
+  });
+}
+
+void GraphReplaceEndpoint(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& epNode = *LuaEndpointNode::Get(L, 2);
+  auto newEp = CheckLuaEndpoint(L, 3);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, epNode, newEp = std::move(newEp)](this auto self, lua_State* /*L*/,
+                                                               int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->ReplaceEndpoint(epNode, newEp);
+    if (err) {
+      throw std::system_error(err, "graph replace_endpoint error");
+    }
+    co_return 0;
+  });
+}
+
+auto GraphSnapshot(lua_State* L) -> int {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  PushGraphSnapshot(L, graph->GetSnapshot());
+  return 1;
+}
+
+auto GraphName(lua_State* L) -> int {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto name = graph->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kGraphMethods = std::to_array<const struct luaL_Reg>({
+    {.name = "start", .func = SafeYield<GraphStart>},
+    {.name = "stop", .func = SafeYield<GraphStop>},
+    {.name = "attach", .func = SafeYield<GraphAttach>},
+    {.name = "detach", .func = SafeYield<GraphDetach>},
+    {.name = "replace_endpoint", .func = SafeYield<GraphReplaceEndpoint>},
+    {.name = "snapshot", .func = SafeCall<GraphSnapshot>},
+    {.name = "name", .func = SafeCall<GraphName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+// --- EndpointNode ---
+
+auto EndpointNodeNew(lua_State* L) -> int {
+  auto endpoint = CheckLuaEndpoint(L, 1);
+  std::string name;
+  if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+    name = luaL_checkstring(L, 2);
+  }
+
+  LuaEndpointNode::MakeShared(L, std::move(endpoint), std::move(name));
+  luaL_getmetatable(L, LuaEndpointNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto IsEndpointNode(lua_State* L) -> int {
+  lua_pushboolean(L, LuaEndpointNode::TryGet(L, 1) != nullptr);
+  return 1;
+}
+
+auto EndpointNodeSink(lua_State* L) -> int {
+  auto& epNode = *LuaEndpointNode::Get(L, 1);
+  LuaPipelineNode::New(L, epNode->GetOutputSink());
+  luaL_getmetatable(L, LuaPipelineNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto EndpointNodeName(lua_State* L) -> int {
+  auto& epNode = *LuaEndpointNode::Get(L, 1);
+  auto name = epNode->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+auto EndpointNodeStats(lua_State* L) -> int {
+  auto& epNode = *LuaEndpointNode::Get(L, 1);
+  auto stats = epNode->GetTrafficStats();
+  lua_createtable(L, 0, 4);
+  lua_pushinteger(L, static_cast<lua_Integer>(stats.ForwardBytes));
+  lua_setfield(L, -2, "forward_bytes");
+  lua_pushinteger(L, static_cast<lua_Integer>(stats.BackwardBytes));
+  lua_setfield(L, -2, "backward_bytes");
+  lua_pushinteger(L, static_cast<lua_Integer>(stats.ForwardPackets));
+  lua_setfield(L, -2, "forward_packets");
+  lua_pushinteger(L, static_cast<lua_Integer>(stats.BackwardPackets));
+  lua_setfield(L, -2, "backward_packets");
+  return 1;
+}
+
+const auto kEndpointNodeMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaEndpointNode::Gc>},
+    {.name = "sink", .func = SafeCall<EndpointNodeSink>},
+    {.name = "name", .func = SafeCall<EndpointNodeName>},
+    {.name = "stats", .func = SafeCall<EndpointNodeStats>},
+    {.name = nullptr, .func = nullptr},
+});
+
+// --- PipelineNode & FilterNode ---
+
+auto PipelineNodeName(lua_State* L) -> int {
+  auto& node = *LuaPipelineNode::Get(L, 1);
+  auto name = node->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kPipelineNodeMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaPipelineNode::Gc>},
+    {.name = "name", .func = SafeCall<PipelineNodeName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+auto FilterNodeNew(lua_State* L) -> int {
+  if (lua_gettop(L) < 3) {
+    throw std::runtime_error("filter_node: expected (name, filters, next_node [, reverse])");
+  }
+  std::string name = luaL_checkstring(L, 1);
+  auto filters = ParseFilterList(L, 2);
+  std::shared_ptr<PipelineNode> next;
+  if (!lua_isnil(L, 3)) {
+    next = CheckLuaPipelineNode(L, 3);
+  }
+  bool reverse = lua_gettop(L) >= 4 ? (lua_toboolean(L, 4) != 0) : false;
+
+  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), std::move(filters), reverse, std::move(next));
+  luaL_getmetatable(L, LuaPipelineNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+// --- FanInNode ---
+
+auto FanInNodeNew(lua_State* L) -> int {
+  std::string name = luaL_checkstring(L, 1);
+  std::shared_ptr<PipelineNode> output;
+  if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+    output = CheckLuaPipelineNode(L, 2);
+  }
+
+  LuaFanInNode::MakeShared(L, std::move(name), std::move(output));
+  luaL_getmetatable(L, LuaFanInNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto FanInNodeSetOutput(lua_State* L) -> int {
+  auto& fanIn = *LuaFanInNode::Get(L, 1);
+  std::shared_ptr<PipelineNode> output;
+  if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+    output = CheckLuaPipelineNode(L, 2);
+  }
+  fanIn->SetOutput(std::move(output));
+  return 0;
+}
+
+void FanInNodeDrain(lua_State* L) {
+  auto& fanIn = *LuaFanInNode::Get(L, 1);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([fanIn](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    co_await fanIn->Drain();
+    co_return 0;
+  });
+}
+
+auto FanInNodeName(lua_State* L) -> int {
+  auto& fanIn = *LuaFanInNode::Get(L, 1);
+  auto name = fanIn->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kFanInNodeMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaFanInNode::Gc>},
+    {.name = "set_output", .func = SafeCall<FanInNodeSetOutput>},
+    {.name = "drain", .func = SafeYield<FanInNodeDrain>},
+    {.name = "name", .func = SafeCall<FanInNodeName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+// --- FanOutNode ---
+
+auto FanOutNodeNew(lua_State* L) -> int {
+  std::string name = luaL_checkstring(L, 1);
+  bool isolateSecondaryErrors = lua_gettop(L) >= 2 ? (lua_toboolean(L, 2) != 0) : true;
+
+  LuaFanOutNode::MakeShared(L, std::move(name), isolateSecondaryErrors);
+  luaL_getmetatable(L, LuaFanOutNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto FanOutNodeAddTarget(lua_State* L) -> int {
+  auto& fanOut = *LuaFanOutNode::Get(L, 1);
+  auto target = CheckLuaPipelineNode(L, 2);
+  bool isPrimary = lua_gettop(L) >= 3 ? (lua_toboolean(L, 3) != 0) : false;
+
+  auto portId = fanOut->AddTarget(std::move(target), isPrimary);
+  lua_pushinteger(L, static_cast<lua_Integer>(portId));
+  return 1;
+}
+
+auto FanOutNodeRemoveTarget(lua_State* L) -> int {
+  auto& fanOut = *LuaFanOutNode::Get(L, 1);
+  auto portId = static_cast<PortId>(luaL_checkinteger(L, 2));
+  fanOut->RemoveTarget(portId);
+  return 0;
+}
+
+auto FanOutNodeName(lua_State* L) -> int {
+  auto& fanOut = *LuaFanOutNode::Get(L, 1);
+  auto name = fanOut->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kFanOutNodeMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaFanOutNode::Gc>},
+    {.name = "add_target", .func = SafeCall<FanOutNodeAddTarget>},
+    {.name = "remove_target", .func = SafeCall<FanOutNodeRemoveTarget>},
+    {.name = "name", .func = SafeCall<FanOutNodeName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+} // namespace
+
+void RegisterPipelineGraph(lua_State* L, LuaInterface& interface) {
+  // Module-level constructors & helpers (module table is at top of stack)
+  lua_pushcfunction(L, SafeCall<GraphNew>);
+  lua_setfield(L, -2, "graph");
+
+  lua_pushcfunction(L, SafeCall<EndpointNodeNew>);
+  lua_setfield(L, -2, "endpoint_node");
+
+  lua_pushcfunction(L, SafeCall<IsEndpointNode>);
+  lua_setfield(L, -2, "is_endpoint_node");
+
+  lua_pushcfunction(L, SafeCall<FilterNodeNew>);
+  lua_setfield(L, -2, "filter_node");
+
+  lua_pushcfunction(L, SafeCall<FanInNodeNew>);
+  lua_setfield(L, -2, "fan_in");
+
+  lua_pushcfunction(L, SafeCall<FanOutNodeNew>);
+  lua_setfield(L, -2, "fan_out");
+
+  // PipelineGraph metatable with separate __index methods table exposed to init.lua
+  luaL_newmetatable(L, LuaPipelineGraph::GetTypeTag());
+  lua_pushcfunction(L, SafeCall<LuaPipelineGraph::Gc>);
+  lua_setfield(L, -2, "__gc");
+
+  lua_newtable(L);
+  lua_pushlightuserdata(L, &interface);
+  luaL_setfuncs(L, kGraphMethods.data(), 1);
+  // Expose methods table to init.lua so high-level helpers can be attached to Graph instances
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -4, "_graph_methods");
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+
+  // EndpointNode metatable
+  luaL_newmetatable(L, LuaEndpointNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kEndpointNodeMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  // PipelineNode metatable
+  luaL_newmetatable(L, LuaPipelineNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kPipelineNodeMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  // FanInNode metatable
+  luaL_newmetatable(L, LuaFanInNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  lua_pushlightuserdata(L, &interface);
+  luaL_setfuncs(L, kFanInNodeMetatable.data(), 1);
+  lua_pop(L, 1);
+
+  // FanOutNode metatable
+  luaL_newmetatable(L, LuaFanOutNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kFanOutNodeMetatable.data(), 0);
+  lua_pop(L, 1);
+}
+
+} // namespace gh

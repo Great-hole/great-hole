@@ -9,16 +9,17 @@ c2 = u2:create_channel("127.0.0.1", 25525)
 
 f = hole.filter_xor("adfasfasghagertasknldgfowpgnhophgoasndgflanhgopwehtgweopgfhweiopgfhiopafnhoawenfopw")
 
-p = hole.pipeline(c1, f, c2)
-
-p:start()
+g = hole.graph("udp-bridge")
+g:start()
+link = g:connect(c1, c2, {
+  filters = { f },
+  name_a = "c1",
+  name_b = "c2",
+})
 
 hole.wait_for_exit()
 
-p:stop()
-
-c2:stop()
-c1:stop()
+g:stop()
 
 u2:stop()
 u1:stop()

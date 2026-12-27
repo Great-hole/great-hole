@@ -51,7 +51,7 @@ graph LR
 ```
 
 - **Thread-Safety**: Endpoints execute reading and writing concurrently using dedicated reader/writer fibers. Zero-copy transfer is preferred via `std::span<uint8_t>`.
-- **Lifecycles**: `Pipeline::Start` spawns read/write loops running in `omni-fiber` fibers. Stopping the pipeline cancels pending IO operations gracefully.
+- **Lifecycles**: `PipelineGraph::Start` / `AttachEndpoint` spawns endpoint reader fibers on the graph control fiber. Stopping the graph cancels pending IO operations and joins all worker fibers gracefully.
 
 ### 2.1 Directed DAG Graph Pipeline (`PipelineGraph`, `PipelineNode`, `EndpointNode`, `FanInNode`, `FanOutNode`)
 

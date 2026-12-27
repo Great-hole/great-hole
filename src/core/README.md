@@ -16,9 +16,8 @@ Endpoints abstract data sources and sinks. They represent network interfaces, so
 Filters process packet payloads as they flow through pipelines.
 - **`FilterXor`**: Simple byte-wise XOR obfuscation filter.
 
-### 3. Pipelines (`Pipeline.hpp`) & Directed Graph Pipeline (`PipelineGraph.hpp`)
-- **`Pipeline`**: Legacy point-to-point bidirectional pipe (`Endpoint A <-> [Filters] <-> Endpoint B`).
-- **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for multi-input / multi-output topologies:
+### 3. Directed Graph Pipeline (`PipelineGraph.hpp`)
+- **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for point-to-point and multi-input / multi-output topologies:
   - **`PipelineNode` / `GraphWorkerNode`**: Minimal virtual datapath edge contract (`GetName()`, `Push(Packet&, Cancel&)`) and optional fiber-worker contract.
   - **`EndpointNode`**: Pure single-caller adapter around `gh::Endpoint` (no internal mutex or queue).
   - **`FanInNode`**: Direct-mode `N → 1` serializer (`Select`-cancellable `Omni::Fiber::Mutex`, plus `Drain()` for hot-swap synchronization).
@@ -68,17 +67,22 @@ if (parserOpt.has_value()) {
 }
 ```
 
-### Setting up a Pipeline
+### Setting up a PipelineGraph
 ```cpp
-#include "Pipeline.hpp"
+#include "EndpointNode.hpp"
 #include "EndpointTun.hpp"
 #include "EndpointUdp.hpp"
+#include "PipelineGraph.hpp"
 
-// Setup endpoints
-auto tun = std::make_shared<gh::EndpointTun>("tun0");
-auto udp = std::make_shared<gh::EndpointUdp>("12.34.56.78", 1234);
+// Setup endpoints and nodes
+auto tun = std::make_shared<gh::EndpointTun>(executor, "tun0");
+auto udp = std::make_shared<gh::EndpointUdp>(executor);
+auto tunNode = std::make_shared<gh::EndpointNode>(tun, "tun0");
+auto udpNode = std::make_shared<gh::EndpointNode>(udp, "udp0");
 
-// Connect them in a Pipeline
-auto pipeline = std::make_shared<gh::Pipeline>(tun, udp);
-pipeline->Start();
+// Connect them in a PipelineGraph
+auto graph = std::make_shared<gh::PipelineGraph>("example");
+co_await graph->Start();
+co_await graph->AttachEndpoint(tunNode, udpNode->GetOutputSink());
+co_await graph->AttachEndpoint(udpNode, tunNode->GetOutputSink());
 ```

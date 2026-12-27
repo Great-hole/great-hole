@@ -33,7 +33,7 @@ static auto HoleOpen(lua_State* L) -> int {
 
   // Register all other sub-units
   RegisterFilter(L, interface);
-  RegisterPipeline(L, interface);
+  RegisterPipelineGraph(L, interface);
   RegisterEndpoint(L, interface);
   RegisterUdp(L, interface);
   RegisterUdpMux(L, interface);

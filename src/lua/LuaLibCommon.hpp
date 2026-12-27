@@ -7,6 +7,7 @@
 #include "LuaInterface.hpp"
 
 #include "EndpointUdpDynMux.hpp"
+#include "InterfaceCommonTypes.hpp"
 
 namespace gh {
 
@@ -37,7 +38,11 @@ public:
   }
 };
 
-class Pipeline;
+class PipelineGraph;
+class PipelineNode;
+class EndpointNode;
+class FanInNode;
+class FanOutNode;
 class Endpoint;
 class Tun;
 class Filter;
@@ -46,7 +51,11 @@ class UdpMux;
 class EndpointTunSplitIp;
 class VpnServer;
 
-using LuaPipeline = LuaSafeUserData<"Hole.pipeline", std::shared_ptr<Pipeline>>;
+using LuaPipelineGraph = LuaSafeUserData<"Hole.graph", std::shared_ptr<PipelineGraph>>;
+using LuaEndpointNode = LuaSafeUserData<"Hole.endpoint-node", std::shared_ptr<EndpointNode>>;
+using LuaPipelineNode = LuaSafeUserData<"Hole.pipeline-node", std::shared_ptr<PipelineNode>>;
+using LuaFanInNode = LuaSafeUserData<"Hole.fan-in", std::shared_ptr<FanInNode>>;
+using LuaFanOutNode = LuaSafeUserData<"Hole.fan-out", std::shared_ptr<FanOutNode>>;
 using LuaEndpoint = LuaSafeUserData<"Hole.endpoint", std::shared_ptr<Endpoint>>;
 using LuaTun = LuaSafeUserData<"Hole.tun", std::shared_ptr<Tun>>;
 using LuaFilter = LuaSafeUserData<"Hole.filter", std::shared_ptr<Filter>>;
@@ -85,9 +94,11 @@ inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {
 }
 
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint>;
+auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineNode>;
+void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot);
 
 void RegisterFilter(lua_State* L, LuaInterface& interface);
-void RegisterPipeline(lua_State* L, LuaInterface& interface);
+void RegisterPipelineGraph(lua_State* L, LuaInterface& interface);
 void RegisterEndpoint(lua_State* L, LuaInterface& interface);
 void RegisterUdp(lua_State* L, LuaInterface& interface);
 void RegisterUdpMux(lua_State* L, LuaInterface& interface);

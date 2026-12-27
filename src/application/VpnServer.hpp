@@ -2,16 +2,19 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <boost/asio.hpp>
 #include <boost/asio/ip/address_v6.hpp>
 
 #include "Coroutine.hpp"
+#include "EndpointNode.hpp"
 #include "EndpointTunSplitIp.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "Filter.hpp"
-#include "Pipeline.hpp"
+#include "InterfaceCommonTypes.hpp"
+#include "PipelineGraph.hpp"
 #include "RpcServiceBase.hpp"
 
 namespace gh {
@@ -33,6 +36,7 @@ public:
   auto RegisterPeer(const UdpDynMux::PskType& psk, const std::vector<boost::asio::ip::address_v6>& ips)
       -> Omni::Fiber::Coroutine<void>;
   auto UnregisterPeer(const UdpDynMux::PskType& psk) -> Omni::Fiber::Coroutine<void>;
+  [[nodiscard]] auto GetPipelineGraph() const -> std::optional<Interface::GraphSnapshot>;
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
@@ -49,12 +53,14 @@ private:
     std::vector<boost::asio::ip::address_v6> Ips;
     std::shared_ptr<UdpDynMux::Channel> UdpChannel;
     std::shared_ptr<EndpointTunSplitIp::Channel> TunChannel;
-    std::shared_ptr<Pipeline> SessionPipeline;
+    std::shared_ptr<EndpointNode> TunNode;
+    std::shared_ptr<EndpointNode> UdpNode;
   };
 
   std::shared_ptr<EndpointTunSplitIp> _TunSplit;
   std::shared_ptr<UdpDynMux> _UdpDynMux;
   std::vector<std::shared_ptr<Filter>> _Filters;
+  std::shared_ptr<PipelineGraph> _Graph;
 
   std::map<UdpDynMux::PskType, std::shared_ptr<Endpoint>> _Endpoints;
 };

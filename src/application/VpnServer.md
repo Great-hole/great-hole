@@ -11,9 +11,9 @@ graph TD
     UdpMux[EndpointUdpDynMux] -->|Connection Callback| Vpn[VpnServer]
     Vpn -->|Accept Events| LuaFiber[Lua Fiber Run Loop]
     LuaFiber -->|Create Channel| TunSplit[EndpointTunSplitIp]
-    LuaFiber -->|Start Bidirectional Pipeline| Pipe[Pipeline]
-    Pipe -->|Read/Write| UdpCh[UdpDynMux::Channel]
-    Pipe -->|Read/Write| TunCh[EndpointTunSplitIp::Channel]
+    LuaFiber -->|Attach Session Nodes| Graph[PipelineGraph]
+    Graph -->|Read/Write| UdpCh[UdpDynMux::Channel]
+    Graph -->|Read/Write| TunCh[EndpointTunSplitIp::Channel]
 ```
 
 ## Key Components
@@ -79,15 +79,14 @@ private:
     std::vector<boost::asio::ip::address_v6> Ips;
     std::shared_ptr<UdpDynMux::Channel> UdpChannel;
     std::shared_ptr<EndpointTunSplitIp::Channel> TunChannel;
-    std::shared_ptr<Pipeline> SessionPipeline;
+    std::shared_ptr<EndpointNode> TunNode;
+    std::shared_ptr<EndpointNode> UdpNode;
   };
 
   std::shared_ptr<EndpointTunSplitIp> _TunSplit;
   std::shared_ptr<UdpDynMux> _UdpDynMux;
   std::vector<std::shared_ptr<Filter>> _Filters;
-
-  std::map<UdpDynMux::PskType, std::shared_ptr<Endpoint>> _Endpoints;
-  Omni::Fiber::RemoteCall _ChannelCall;
+  std::shared_ptr<PipelineGraph> _Graph;
 };
 
 } // namespace gh

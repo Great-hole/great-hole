@@ -7,7 +7,6 @@
 
 namespace gh {
 
-class Pipeline;
 class Cancel;
 
 // Expose C++ interface to lua script

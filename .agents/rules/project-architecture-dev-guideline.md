@@ -93,3 +93,6 @@ Documentation in this project is split into two categories based on target audie
 - **src/android**:
   - [src/android/README.md](../../src/android/README.md) - Android CMake targets, dependency/workflow build instructions, and JNI contract reference.
   - [src/android/DESIGN.md](../../src/android/DESIGN.md) - Internal layering between `great-hole-android` (`PlatformImpl`) and `androidhole_dataplane` (`JniSession`), threading, and lifecycle.
+- **src/lua**:
+  - [src/lua/README.md](../../src/lua/README.md) - Public Lua `hole` module API reference, `PipelineGraph` primitives, `init.lua` helpers, and usage examples.
+  - [src/lua/DESIGN.md](../../src/lua/DESIGN.md) - Internal design of the Lua coroutine/OmniFiber bridge, `LuaSafeUserData` type system, and two-layer `PipelineGraph` binding.

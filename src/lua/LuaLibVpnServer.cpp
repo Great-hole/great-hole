@@ -105,11 +105,23 @@ static auto VpnServerAsUdpDynMuxChannelNotification(lua_State* L) -> int {
   return 1;
 }
 
+static auto VpnServerSnapshot(lua_State* L) -> int {
+  auto& srv = *LuaVpnServer::Get(L, 1);
+  auto snapshot = srv->GetPipelineGraph();
+  if (!snapshot.has_value()) {
+    lua_pushnil(L);
+    return 1;
+  }
+  PushGraphSnapshot(L, *snapshot);
+  return 1;
+}
+
 static const struct luaL_Reg kVpnServerMetatable[] = {
     {"__gc", SafeCall<LuaVpnServer::Gc>},
     {"register_peer", SafeYield<VpnServerRegisterPeer>},
     {"unregister_peer", SafeYield<VpnServerUnregisterPeer>},
     {"as_udp_dyn_mux_channel_notification", SafeCall<VpnServerAsUdpDynMuxChannelNotification>},
+    {"snapshot", SafeCall<VpnServerSnapshot>},
     {"start", SafeYield<VpnServerStart>},
     {"stop", SafeYield<VpnServerStop>},
     {nullptr, nullptr}};

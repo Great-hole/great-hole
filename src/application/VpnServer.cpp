@@ -7,8 +7,7 @@
 #include <boost/asio/ip/address_v6.hpp>
 #include <boost/log/trivial.hpp>
 
-#include "Select.hpp"
-#include "SelectPair.hpp"
+#include "PipelineNode.hpp"
 
 namespace gh {
 
@@ -41,14 +40,31 @@ auto VpnServer::UnregisterPeer(const UdpDynMux::PskType& psk) -> Omni::Fiber::Co
   co_return;
 }
 
+auto VpnServer::GetPipelineGraph() const -> std::optional<Interface::GraphSnapshot> {
+  if (!_Graph) {
+    return std::nullopt;
+  }
+  return _Graph->GetSnapshot();
+}
+
 auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> {
   auto& endpoint = dynamic_cast<VpnServer::Endpoint&>(target);
   BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel established: " << endpoint.UdpChannel->GetName();
   co_await RunInService([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
-    if (endpoint.SessionPipeline) {
+    if (!_Graph) {
+      co_return;
+    }
+
+    if (endpoint.TunNode || endpoint.UdpNode || endpoint.TunChannel) {
       BOOST_LOG_TRIVIAL(warning) << "VpnServer: Client session already exists, cleaning up old session";
-      co_await endpoint.SessionPipeline->Stop();
-      endpoint.SessionPipeline.reset();
+      if (endpoint.TunNode) {
+        co_await _Graph->DetachEndpoint(endpoint.TunNode);
+        endpoint.TunNode.reset();
+      }
+      if (endpoint.UdpNode) {
+        co_await _Graph->DetachEndpoint(endpoint.UdpNode);
+        endpoint.UdpNode.reset();
+      }
       if (endpoint.TunChannel) {
         co_await _TunSplit->RemoveChannel(endpoint.TunChannel);
         endpoint.TunChannel.reset();
@@ -62,19 +78,38 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
       co_return;
     }
 
-    BOOST_LOG_TRIVIAL(info) << "VpnServer: Starting bidirectional pipeline";
-    auto pipe = std::make_shared<Pipeline>(tunChannel, _Filters, endpoint.UdpChannel);
+    BOOST_LOG_TRIVIAL(info) << "VpnServer: Attaching bidirectional session nodes to PipelineGraph";
+    auto tunNode = std::make_shared<EndpointNode>(tunChannel, std::format("VpnServer:tun[{}]", tunChannel->GetName()));
+    auto udpNode = std::make_shared<EndpointNode>(endpoint.UdpChannel,
+                                                  std::format("VpnServer:udp[{}]", endpoint.UdpChannel->GetName()));
 
-    auto err = co_await pipe->Start();
-    if (err) {
-      BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to start pipeline";
-      co_await pipe->Stop();
+    std::shared_ptr<PipelineNode> tunToUdp = udpNode->GetOutputSink();
+    std::shared_ptr<PipelineNode> udpToTun = tunNode->GetOutputSink();
+    if (!_Filters.empty()) {
+      tunToUdp = std::make_shared<FilterNode>(std::format("VpnServer:filter-out[{}]", endpoint.UdpChannel->GetName()),
+                                              _Filters, false, std::move(tunToUdp));
+      udpToTun = std::make_shared<FilterNode>(std::format("VpnServer:filter-in[{}]", endpoint.UdpChannel->GetName()),
+                                              _Filters, true, std::move(udpToTun));
+    }
+
+    auto errTun = co_await _Graph->AttachEndpoint(tunNode, std::move(tunToUdp));
+    if (errTun) {
+      BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach tun endpoint node: " << errTun.message();
+      co_await _TunSplit->RemoveChannel(tunChannel);
+      co_return;
+    }
+
+    auto errUdp = co_await _Graph->AttachEndpoint(udpNode, std::move(udpToTun));
+    if (errUdp) {
+      BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach udp endpoint node: " << errUdp.message();
+      co_await _Graph->DetachEndpoint(tunNode);
       co_await _TunSplit->RemoveChannel(tunChannel);
       co_return;
     }
 
     endpoint.TunChannel = std::move(tunChannel);
-    endpoint.SessionPipeline = std::move(pipe);
+    endpoint.TunNode = std::move(tunNode);
+    endpoint.UdpNode = std::move(udpNode);
   });
 }
 
@@ -82,10 +117,18 @@ auto VpnServer::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
   auto& endpoint = dynamic_cast<VpnServer::Endpoint&>(target);
   BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel closed: " << endpoint.UdpChannel->GetName();
   co_await RunInService([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
-    if (endpoint.SessionPipeline) {
+    if (endpoint.TunNode || endpoint.UdpNode) {
       BOOST_LOG_TRIVIAL(info) << "VpnServer: Cleaning up disconnected client session";
-      co_await endpoint.SessionPipeline->Stop();
-      endpoint.SessionPipeline.reset();
+      if (_Graph) {
+        if (endpoint.TunNode) {
+          co_await _Graph->DetachEndpoint(endpoint.TunNode);
+        }
+        if (endpoint.UdpNode) {
+          co_await _Graph->DetachEndpoint(endpoint.UdpNode);
+        }
+      }
+      endpoint.TunNode.reset();
+      endpoint.UdpNode.reset();
     }
     if (endpoint.TunChannel) {
       co_await _TunSplit->RemoveChannel(endpoint.TunChannel);
@@ -99,6 +142,13 @@ auto VpnServer::GetName() const -> std::string {
 }
 
 auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
+  _Graph = std::make_shared<PipelineGraph>(GetName());
+  auto err = co_await _Graph->Start();
+  if (err) {
+    _Graph.reset();
+    co_return err;
+  }
+
   if (_UdpDynMux) {
     for (auto const& [psk, endpoint] : _Endpoints) {
       endpoint->UdpChannel = co_await _UdpDynMux->CreateChannel(psk, *endpoint);
@@ -110,11 +160,14 @@ auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
 auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   // Cleanup all sessions on stop
   BOOST_LOG_TRIVIAL(info) << "VpnServer: Stopping all client sessions";
+  if (_Graph) {
+    co_await _Graph->Stop();
+    _Graph.reset();
+  }
+
   for (auto& [psk, endpoint] : _Endpoints) {
-    if (endpoint->SessionPipeline) {
-      co_await endpoint->SessionPipeline->Stop();
-      endpoint->SessionPipeline.reset();
-    }
+    endpoint->TunNode.reset();
+    endpoint->UdpNode.reset();
     if (endpoint->TunChannel) {
       co_await _TunSplit->RemoveChannel(endpoint->TunChannel);
       endpoint->TunChannel.reset();

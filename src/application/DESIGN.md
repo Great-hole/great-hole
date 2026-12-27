@@ -199,6 +199,18 @@ Sessions are represented by `VpnClientSession`, which manages its state via an e
 
 ---
 
+## VpnServer Architecture
+
+`VpnServer` (`VpnServer.hpp/.cpp`, Linux/POSIX) inherits from `RpcServiceBase` and `UdpDynMux::ChannelNotification` and owns a single shared `PipelineGraph` (`_Graph`) per active run:
+
+- **`DoStart()`**: Creates and starts `_Graph`, then creates `UdpDynMux::Channel` instances for all pre-registered peers.
+- **`OnChannelEstablished()`**: Creates a per-peer `EndpointTunSplitIp::Channel`, wraps both `TunChannel` and `UdpChannel` in `EndpointNode`s, optionally inserts forward/reverse `FilterNode`s when `_Filters` is non-empty, and attaches both workers to `_Graph` (rolling back cleanly if the second attach fails).
+- **`OnChannelClosed()`**: Detaches both `EndpointNode`s from `_Graph` and removes the `TunSplitIp` channel.
+- **`DoGracefulStop()`**: Stops `_Graph` first (joining all session worker fibers and clearing read targets), then clears node handles and removes remaining `TunSplitIp` channels.
+- **`GetPipelineGraph()`**: Exposes `_Graph->GetSnapshot()` as `std::optional<Interface::GraphSnapshot>`.
+
+---
+
 ## Generic IP/UDP Packet Codec (`UdpPacketCodec`)
 
 `UdpPacketCodec` (`UdpPacketCodec.hpp/.cpp`) provides a pure-C++, platform-agnostic IPv4/IPv6 + UDP packet extractor and reply builder (no WinDivert or DNS-specific dependencies):

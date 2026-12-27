@@ -8,11 +8,12 @@
 #include "Asio.hpp"
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
+#include "EndpointNode.hpp"
 #include "EndpointTunSplitIp.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "Filter.hpp"
 #include "GetCurrentOmniFiber.hpp"
-#include "Pipeline.hpp"
+#include "PipelineGraph.hpp"
 #include "ResolverStaticEndpoint.hpp"
 #include "Utils.hpp"
 #include "VpnServer.hpp"
@@ -174,14 +175,22 @@ TEST(VpnServerTest, EndToEndBidirectionalRouting) {
     auto clientTunChannel = co_await tunClient->CreateChannel({serverIp, MapToV6(serverIpV4)});
     EXPECT_NE(clientTunChannel, nullptr);
 
-    auto clientPipeline =
-        std::make_shared<Pipeline>(clientTunChannel, std::vector<std::shared_ptr<Filter>>{}, clientChannel);
-    EXPECT_FALSE(co_await clientPipeline->Start());
+    auto clientGraph = std::make_shared<PipelineGraph>("TestClientGraph");
+    EXPECT_FALSE(co_await clientGraph->Start());
+    auto clientTunNode = std::make_shared<EndpointNode>(clientTunChannel, "client_tun_node");
+    auto clientUdpNode = std::make_shared<EndpointNode>(clientChannel, "client_udp_node");
+    EXPECT_FALSE(co_await clientGraph->AttachEndpoint(clientTunNode, clientUdpNode->GetOutputSink()));
+    EXPECT_FALSE(co_await clientGraph->AttachEndpoint(clientUdpNode, clientTunNode->GetOutputSink()));
 
     // Wait for server notification / pipelines to set up
     boost::asio::steady_timer waitTimer(io.get_executor());
     waitTimer.expires_after(std::chrono::milliseconds(20));
     co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
+
+    auto serverSnapshot = vpnServer->GetPipelineGraph();
+    ASSERT_TRUE(serverSnapshot.has_value());
+    EXPECT_EQ(serverSnapshot->Workers.size(), 2U);
+    EXPECT_EQ(serverSnapshot->Edges.size(), 2U);
 
     boost::asio::posix::stream_descriptor clientStack(io.get_executor(), fdsClient[1]);
     boost::asio::posix::stream_descriptor serverStack(io.get_executor(), fdsServer[1]);
@@ -255,7 +264,7 @@ TEST(VpnServerTest, EndToEndBidirectionalRouting) {
     }
 
     // Cleanup
-    co_await clientPipeline->Stop();
+    co_await clientGraph->Stop();
     co_await vpnServer->Stop();
     co_await udpClient->Stop();
     co_await udpServer->Stop();
