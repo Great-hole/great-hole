@@ -93,9 +93,14 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
   auto duration = BackoffTimerDuration(kRandomnessPercent, kInit, kStep, kMaximum);
   while (!_Service.value()._Stop.IsTriggered()) {
     if (_Peer.has_value()) {
-      BOOST_LOG_TRIVIAL(info) << std::format("{} negotiating sending initiate Local({}:{}@{})", GetName(), _LocalRxId,
-                                             _RemoteRxId, boost::lexical_cast<std::string>(_Peer.value()));
-      co_await _Parent.SendControlInitiate(_Peer.value(), _Psk, _LocalRxId, _RemoteRxId);
+      if (!_SkipNextNegotiateSend) {
+        BOOST_LOG_TRIVIAL(info) << std::format("{} negotiating sending initiate Local({}:0@{})", GetName(), _LocalRxId,
+                                               boost::lexical_cast<std::string>(_Peer.value()));
+        // Always announce peerRxId = 0 while in State::kNegotiating: sending a cached
+        // _RemoteRxId makes a kRunning peer observe both IDs matched and stay silent.
+        co_await _Parent.SendControlInitiate(_Peer.value(), _Psk, _LocalRxId, 0);
+      }
+      _SkipNextNegotiateSend = false;
       boost::asio::steady_timer timer(_Parent._Socket.get_executor());
       timer.expires_after(duration());
       auto [stopped, state, err] = co_await Omni::Fiber::Select(
@@ -112,6 +117,7 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
                                   Omni::Fiber::AsioApply([](auto err) -> auto { return err; })));
       if (state.has_value()) {
         if (state.value() != State::kNegotiating) {
+          _SkipNextNegotiateSend = false;
           co_return state.value();
         }
       }
@@ -140,6 +146,7 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
                                   }));
       if (state.has_value()) {
         if (state.value() != State::kNegotiating) {
+          _SkipNextNegotiateSend = false;
           co_return state.value();
         }
       }
@@ -155,6 +162,7 @@ auto UdpDynMux::Channel::DoWorkRunning() -> Omni::Fiber::Coroutine<UdpDynMux::Ch
       BOOST_LOG_TRIVIAL(warning) << GetName() << " session timeout, resetting to negotiating";
       _Peer = std::nullopt;
       _RemoteRxId = 0;
+      _SkipNextNegotiateSend = false;
       co_return State::kNegotiating;
     }
 
@@ -282,11 +290,17 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                         _Peer = peer; // peer address is strictly updated only on receiving INITIATE
                       }
 
-                      if (!myRxMatches) {
+                      const auto nextState = (myRxMatches || (_State == State::kRunning && peerRxMatches))
+                                                 ? State::kRunning
+                                                 : State::kNegotiating;
+                      if (!myRxMatches || !peerRxMatches) {
                         co_await _Parent.SendControlInitiate(peer, psk, _LocalRxId, _RemoteRxId);
+                        if (nextState == State::kNegotiating) {
+                          _SkipNextNegotiateSend = true;
+                        }
                       }
 
-                      co_return State::kRunning;
+                      co_return nextState;
                     };
                   };
                 },
@@ -332,6 +346,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                       BOOST_LOG_TRIVIAL(warning) << GetName() << " received INVALID_PSK, restart channel";
                       _Peer = std::nullopt;
                       _RemoteRxId = 0;
+                      _SkipNextNegotiateSend = false;
                       co_return State::kNegotiating;
                     };
                   };
@@ -344,6 +359,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                             << GetName()
                             << " received INVALID_ADDRESS, resetting state to negotiating (without resolving)";
                         _RemoteRxId = 0;
+                        _SkipNextNegotiateSend = false;
                         co_return State::kNegotiating;
                       }
                       co_return _State;
@@ -358,6 +374,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                             << GetName() << " received INVALID_CHANNEL, resetting state to negotiating";
                         _Peer = std::nullopt;
                         _RemoteRxId = 0;
+                        _SkipNextNegotiateSend = false;
                         co_return State::kNegotiating;
                       }
                       co_return _State;

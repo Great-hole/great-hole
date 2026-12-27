@@ -67,7 +67,7 @@ For any packet starting with `0x0000`, the 3rd byte specifies the **Message Type
                                 [running] -------------+
 ```
 
-- **Negotiation**: Retries sending `INITIATE` every 1 second until the peer responds with compatible `INITIATE`.
+- **Negotiation**: While in `kNegotiating`, retries sending `INITIATE` with `PeerRxId = 0` using exponential backoff until convergence. Upon receiving `INITIATE`, an endpoint replies whenever either side's view of the peer Rx ID is stale (`!myRxMatches || !peerRxMatches`) and transitions to (or stays in) `kRunning` only when `myRxMatches || (_State == kRunning && peerRxMatches)`.
 - **Version Compatibility**: On receiving `INITIATE`, we check if the peer's major and minor version matches ours. If not compatible, we respond with `INITIATE_FAIL` and stop/fail the channel.
 - **Peer Address Updates**: The peer address is strictly updated only upon receiving a valid `INITIATE` packet.
 - **Simultaneous Start**: If both ends initiate negotiation simultaneously, both send `INITIATE` and receive each other's Rx IDs, transitioning directly to `kRunning`.

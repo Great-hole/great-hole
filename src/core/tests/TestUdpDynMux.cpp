@@ -1,5 +1,12 @@
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -11,12 +18,17 @@
 #include "Coroutine.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "EndpointUdpDynMuxProtocol.hpp"
+#include "ErrorCode.hpp"
 #include "Fiber.hpp"
 #include "GetCurrentOmniFiber.hpp"
 #include "Manager.hpp"
 #include "OmniYield.hpp"
 #include "Packet.hpp"
 #include "ResolverStaticEndpoint.hpp"
+#include "TimeTravel.hpp"
+#include "Utils/Overload.hpp"
+#include "Utils/PacketBuilder.hpp"
+#include "Utils/ToC.hpp"
 
 using boost::asio::ip::udp;
 using namespace gh;
@@ -24,6 +36,118 @@ using namespace gh;
 namespace {
 
 struct TestTarget : public UdpDynMux::ChannelNotificationTarget {};
+
+class CountingNotification : public UdpDynMux::ChannelNotification {
+public:
+  auto OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& /*target*/) -> Omni::Fiber::Coroutine<void> override {
+    ++EstablishedCount;
+    co_return;
+  }
+
+  auto OnChannelClosed(UdpDynMux::ChannelNotificationTarget& /*target*/) -> Omni::Fiber::Coroutine<void> override {
+    ++ClosedCount;
+    co_return;
+  }
+
+  int EstablishedCount = 0;
+  int ClosedCount = 0;
+};
+
+class AsioWarpListener : public Omni::TimeTravel::IWarpListener {
+public:
+  explicit AsioWarpListener(boost::asio::io_context& io) : _Io(io) {}
+
+  void OnPreWarp() override {
+#ifndef _WIN32
+    _Io.notify_fork(boost::asio::io_context::fork_prepare);
+#endif
+  }
+
+  void OnPostWarpParent() override {
+#ifndef _WIN32
+    _Io.notify_fork(boost::asio::io_context::fork_parent);
+#endif
+  }
+
+  void OnPostWarpChild() override {
+#ifndef _WIN32
+    _Io.notify_fork(boost::asio::io_context::fork_child);
+#endif
+    boost::asio::post(_Io, [] {});
+    auto dummyTimer = std::make_shared<boost::asio::steady_timer>(_Io);
+    dummyTimer->expires_at(std::chrono::steady_clock::time_point::min());
+    dummyTimer->async_wait([dummyTimer](const std::error_code&) {});
+  }
+
+private:
+  boost::asio::io_context& _Io;
+};
+
+struct ParsedInitiate {
+  UdpDynMux::PskType Psk{};
+  uint16_t RxId = 0;
+  uint16_t PeerRxId = 0;
+};
+
+struct InitiateWireParams {
+  UdpDynMux::PskType Psk{};
+  uint16_t SenderRxId = 0;
+  uint16_t TargetRxId = 0;
+};
+
+constexpr size_t kInitiateWireSize = 27;
+constexpr size_t kRxBufSize = 256;
+constexpr int kMaxYieldSpins = 16;
+
+auto BuildInitiateWire(const InitiateWireParams& params) -> std::array<uint8_t, kInitiateWireSize> {
+  std::array<uint8_t, 27> buf{};
+  PacketBuilder<UdpDynMuxProto::PacketUdpDynMux, 0> builder(buf);
+  builder(ToC<UdpDynMuxProto::EnumChannel::kControlChannel>())(ToC<UdpDynMuxProto::MsgType::kInitiate>())(
+      std::span<const uint8_t, UdpDynMux::kPskSize>(params.Psk), params.SenderRxId, params.TargetRxId,
+      UdpDynMuxProto::kMajorVersion, UdpDynMuxProto::kMinorVersion, UdpDynMuxProto::kPatchVersion);
+  return buf;
+}
+
+auto ParseInitiateWire(std::span<const uint8_t> data) -> std::optional<ParsedInitiate> {
+  if (!UdpDynMuxProto::PacketUdpDynMux::Validate(data)) {
+    return std::nullopt;
+  }
+  return PacketParser<std::optional<ParsedInitiate>, UdpDynMuxProto::PacketUdpDynMux, 0>{data}(
+             Overload{
+                 [](C<UdpDynMuxProto::EnumChannel::kControlChannel>) -> auto {
+                   return Overload{
+                       [](C<UdpDynMuxProto::MsgType::kInitiate>) -> auto {
+                         return [](auto pskSpan, auto rxId, auto peerRxId, auto /*major*/, auto /*minor*/,
+                                   auto /*patch*/) -> std::optional<ParsedInitiate> {
+                           ParsedInitiate out;
+                           std::ranges::copy(pskSpan, out.Psk.begin());
+                           out.RxId = rxId;
+                           out.PeerRxId = peerRxId;
+                           return out;
+                         };
+                       },
+                       [](C<UdpDynMuxProto::MsgType::kInitiateFail>) -> auto {
+                         return [](auto&&...) -> std::optional<ParsedInitiate> { return std::nullopt; };
+                       },
+                       [](C<UdpDynMuxProto::MsgType::kKeepalive>) -> auto {
+                         return [](auto&&...) -> std::optional<ParsedInitiate> { return std::nullopt; };
+                       },
+                       [](C<UdpDynMuxProto::MsgType::kInvalidPsk>) -> auto {
+                         return [](auto&&...) -> std::optional<ParsedInitiate> { return std::nullopt; };
+                       },
+                       [](C<UdpDynMuxProto::MsgType::kInvalidAddress>) -> auto {
+                         return [](auto&&...) -> std::optional<ParsedInitiate> { return std::nullopt; };
+                       },
+                       [](C<UdpDynMuxProto::MsgType::kInvalidChannel>) -> auto {
+                         return [](auto&&...) -> std::optional<ParsedInitiate> { return std::nullopt; };
+                       },
+                       [](UdpDynMuxProto::MsgType) -> std::optional<ParsedInitiate> { return std::nullopt; },
+                   };
+                 },
+                 [](UdpDynMuxProto::EnumChannel) -> std::optional<ParsedInitiate> { return std::nullopt; },
+             })
+      .Value();
+}
 
 void RunEventLoop(boost::asio::io_context& io) {
   io.restart();
@@ -915,4 +1039,314 @@ TEST(UdpDynMuxTest, RemoveChannel) {
 
   RunEventLoop(io);
   EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpDynMuxTest, NegotiatingDoesNotPrematurelyRunOnRepeatedZeroInitiate) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  Omni::TimeTravel::Client timeClient;
+  AsioWarpListener listener(io);
+  timeClient.RegisterListener(listener);
+
+  CountingNotification notifications;
+  auto dev1 = std::make_shared<UdpDynMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0),
+                                          notifications);
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    EXPECT_FALSE(co_await dev1->Start());
+
+    UdpDynMux::PskType psk = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    TestTarget target1;
+    auto ch1 = co_await dev1->CreateChannel(psk, target1);
+    EXPECT_NE(ch1, nullptr);
+
+    udp::socket peerSock(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    constexpr uint16_t kPeerRx = 12345;
+    auto initZero = BuildInitiateWire({.Psk = psk, .SenderRxId = kPeerRx, .TargetRxId = 0});
+
+    // 1st zero-PeerRxId initiate: responder learns peer RxId and replies, but stays kNegotiating.
+    co_await peerSock.async_send_to(boost::asio::buffer(initZero), dev1->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    std::array<uint8_t, kRxBufSize> rxBuf{};
+    udp::endpoint sender;
+    auto [rxErr1, n1] =
+        co_await peerSock.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(rxErr1);
+    auto reply1 = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n1));
+    EXPECT_TRUE(reply1.has_value());
+    if (!reply1.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(reply1->PeerRxId, kPeerRx);
+    uint16_t dev1Rx = reply1->RxId;
+    EXPECT_NE(dev1Rx, 0);
+    EXPECT_EQ(ch1->GetChannelState(), UdpDynMux::Channel::State::kNegotiating);
+    EXPECT_EQ(notifications.EstablishedCount, 0);
+
+    // Verify _SkipNextNegotiateSend suppressed any immediate duplicate probe prior to backoff expiry.
+    co_await Omni::Fiber::OmniYield();
+    timeClient.FastForward(std::chrono::milliseconds(100));
+    co_await Omni::Fiber::OmniYield();
+    EXPECT_EQ(peerSock.available(), 0U);
+
+    // 2nd zero-PeerRxId initiate (simulating lost reply1 + client retransmit): must still NOT enter kRunning.
+    co_await peerSock.async_send_to(boost::asio::buffer(initZero), dev1->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    auto [rxErr2, n2] =
+        co_await peerSock.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(rxErr2);
+    auto reply2 = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n2));
+    EXPECT_TRUE(reply2.has_value());
+    if (!reply2.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(reply2->PeerRxId, kPeerRx);
+    EXPECT_EQ(ch1->GetChannelState(), UdpDynMux::Channel::State::kNegotiating);
+    EXPECT_EQ(notifications.EstablishedCount, 0);
+
+    Cancel cancelObj;
+    std::string msg = "Hello!";
+    Packet blockedPkt(msg.size());
+    std::ranges::copy(msg, reinterpret_cast<char*>(blockedPkt.Data().data()));
+    auto preWriteErr = co_await ch1->Write(blockedPkt, cancelObj);
+    EXPECT_EQ(preWriteErr, Error(AppMinorErrorCategory::kInvalidPacketSession));
+
+    // 3rd packet echoes dev1Rx -> completes 3-way handshake with zero further initiate ping-pong.
+    auto initDone = BuildInitiateWire({.Psk = psk, .SenderRxId = kPeerRx, .TargetRxId = dev1Rx});
+    co_await peerSock.async_send_to(boost::asio::buffer(initDone), dev1->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    for (int spin = 0; spin < kMaxYieldSpins && ch1->GetChannelState() != UdpDynMux::Channel::State::kRunning; ++spin) {
+      co_await Omni::Fiber::OmniYield();
+    }
+    EXPECT_EQ(ch1->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+    EXPECT_EQ(notifications.EstablishedCount, 1);
+    EXPECT_EQ(notifications.ClosedCount, 0);
+    EXPECT_EQ(peerSock.available(), 0U);
+
+    Packet okPkt(msg.size());
+    std::ranges::copy(msg, reinterpret_cast<char*>(okPkt.Data().data()));
+    auto okWriteErr = co_await ch1->Write(okPkt, cancelObj);
+    EXPECT_FALSE(okWriteErr);
+
+    auto [rxErrData, dataBytes] =
+        co_await peerSock.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(rxErrData);
+    EXPECT_EQ(dataBytes, 2 + msg.size());
+    uint16_t wireChannel = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[0]) << 8) | rxBuf[1]);
+    EXPECT_EQ(wireChannel, kPeerRx);
+
+    peerSock.close();
+    co_await dev1->Stop();
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpDynMuxTest, LateZeroPeerRxInitiateDoesNotDeadlock) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  CountingNotification notifications;
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    udp::socket rawPeer(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto resolver = std::make_shared<ResolverStaticEndpoint>(rawPeer.local_endpoint());
+
+    auto dev2 = std::make_shared<UdpDynMux>(io.get_executor(),
+                                            udp::endpoint(boost::asio::ip::address_v6::loopback(), 0), notifications);
+    EXPECT_FALSE(co_await dev2->Start());
+
+    UdpDynMux::PskType psk = {7, 7, 7, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    TestTarget target2;
+    auto ch2 = co_await dev2->CreateChannel(psk, target2, resolver);
+    EXPECT_NE(ch2, nullptr);
+
+    std::array<uint8_t, kRxBufSize> rxBuf{};
+    udp::endpoint sender;
+    auto [rawErr1, n1] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(rawErr1);
+    auto init1 = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n1));
+    EXPECT_TRUE(init1.has_value());
+    if (!init1.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(init1->PeerRxId, 0);
+    uint16_t dev2Rx = init1->RxId;
+
+    // Peer replies with matched dev2Rx -> ch2 enters kRunning and replies INITIATE(dev2Rx, kRawPeerRx).
+    constexpr uint16_t kRawPeerRx = 0x4321;
+    auto peerReply = BuildInitiateWire({.Psk = psk, .SenderRxId = kRawPeerRx, .TargetRxId = dev2Rx});
+    co_await rawPeer.async_send_to(boost::asio::buffer(peerReply), dev2->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    auto [ackErr, nAck] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(ackErr);
+    auto ack = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), nAck));
+    EXPECT_TRUE(ack.has_value());
+    if (!ack.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(ack->RxId, dev2Rx);
+    EXPECT_EQ(ack->PeerRxId, kRawPeerRx);
+
+    for (int spin = 0; spin < kMaxYieldSpins && ch2->GetChannelState() != UdpDynMux::Channel::State::kRunning; ++spin) {
+      co_await Omni::Fiber::OmniYield();
+    }
+    EXPECT_EQ(ch2->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+    EXPECT_EQ(notifications.EstablishedCount, 1);
+
+    // Delayed stale PeerRxId=0 INITIATE arrives from the same peer while ch2 is kRunning.
+    auto staleZero = BuildInitiateWire({.Psk = psk, .SenderRxId = kRawPeerRx, .TargetRxId = 0});
+    co_await rawPeer.async_send_to(boost::asio::buffer(staleZero), dev2->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+
+    // ch2 MUST reply to unblock the peer AND remain in kRunning without firing OnChannelClosed.
+    auto [rawErr2, n2] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(rawErr2);
+    auto reply = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n2));
+    EXPECT_TRUE(reply.has_value());
+    if (!reply.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(reply->RxId, dev2Rx);
+    EXPECT_EQ(reply->PeerRxId, kRawPeerRx);
+    EXPECT_EQ(ch2->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+    EXPECT_EQ(notifications.ClosedCount, 0);
+
+    Cancel cancelObj;
+    std::string payload = "StillRunning!";
+    Packet p(payload.size());
+    std::ranges::copy(payload, reinterpret_cast<char*>(p.Data().data()));
+    EXPECT_FALSE(co_await ch2->Write(p, cancelObj));
+
+    auto [rawErrData, dataBytes] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(rawErrData);
+    EXPECT_EQ(dataBytes, 2 + payload.size());
+    uint16_t wireChannel = static_cast<uint16_t>((static_cast<uint16_t>(rxBuf[0]) << 8) | rxBuf[1]);
+    EXPECT_EQ(wireChannel, kRawPeerRx);
+
+    rawPeer.close();
+    co_await dev2->Stop();
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpDynMuxTest, NegotiatingBackoffRetransmitsZeroPeerRxIdViaTimeTravel) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  Omni::TimeTravel::Client timeClient;
+  AsioWarpListener listener(io);
+  timeClient.RegisterListener(listener);
+
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    udp::socket rawPeer(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto resolver = std::make_shared<ResolverStaticEndpoint>(rawPeer.local_endpoint());
+
+    auto dev =
+        std::make_shared<UdpDynMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    EXPECT_FALSE(co_await dev->Start());
+
+    UdpDynMux::PskType psk = {4, 3, 2, 1, 4, 3, 2, 1, 4, 3, 2, 1, 4, 3, 2, 1};
+    TestTarget target;
+    auto ch = co_await dev->CreateChannel(psk, target, resolver);
+    EXPECT_NE(ch, nullptr);
+
+    std::array<uint8_t, kRxBufSize> rxBuf{};
+    udp::endpoint sender;
+    // Initial probe from kNegotiating carries PeerRxId = 0.
+    auto [err1, n1] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(err1);
+    auto init1 = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n1));
+    EXPECT_TRUE(init1.has_value());
+    if (!init1.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(init1->PeerRxId, 0);
+    uint16_t devRx = init1->RxId;
+
+    // Peer responds with PeerRxId = 0 (simultaneous start where peer hasn't seen devRx yet).
+    // ch learns kPeerRx into _RemoteRxId, sends reply INITIATE(devRx, kPeerRx), and stays kNegotiating.
+    constexpr uint16_t kPeerRx = 0x2222;
+    auto simInit = BuildInitiateWire({.Psk = psk, .SenderRxId = kPeerRx, .TargetRxId = 0});
+    co_await rawPeer.async_send_to(boost::asio::buffer(simInit), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+
+    auto [err2, n2] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(err2);
+    auto reply = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n2));
+    EXPECT_TRUE(reply.has_value());
+    if (!reply.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(reply->PeerRxId, kPeerRx);
+    EXPECT_EQ(ch->GetRemoteRxId(), kPeerRx);
+    EXPECT_EQ(ch->GetChannelState(), UdpDynMux::Channel::State::kNegotiating);
+
+    // Simulate that reply was lost on the wire: fast-forward virtual clock past backoff (max initial = 1.5s)
+    // and verify DoWorkNegotiating() announces PeerRxId = 0 EVEN THOUGH _RemoteRxId == kPeerRx is cached!
+    co_await Omni::Fiber::OmniYield();
+    timeClient.FastForward(std::chrono::seconds(2));
+
+    auto [err3, n3] =
+        co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(err3);
+    auto retransmit = ParseInitiateWire(std::span<const uint8_t>(rxBuf.data(), n3));
+    EXPECT_TRUE(retransmit.has_value());
+    if (!retransmit.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(retransmit->RxId, devRx);
+    EXPECT_EQ(retransmit->PeerRxId, 0);
+
+    // Peer now echoes devRx and handshake converges to kRunning.
+    auto finalAck = BuildInitiateWire({.Psk = psk, .SenderRxId = kPeerRx, .TargetRxId = devRx});
+    co_await rawPeer.async_send_to(boost::asio::buffer(finalAck), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    for (int spin = 0; spin < kMaxYieldSpins && ch->GetChannelState() != UdpDynMux::Channel::State::kRunning; ++spin) {
+      co_await Omni::Fiber::OmniYield();
+    }
+    EXPECT_EQ(ch->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+
+    rawPeer.close();
+    co_await dev->Stop();
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}
+
+auto main(int argc, char* argv[]) -> int {
+  if (std::getenv("OMNI_TIMETRAVEL_IS_CHILD") != nullptr) {
+    std::cout << "[Child] Running Google Test suite..." << std::endl;
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+  }
+
+  std::cout << "[Parent] Starting orchestrator..." << std::endl;
+  Omni::TimeTravel::Orchestrator orchestrator;
+  const int status = orchestrator.Run(argv);
+  std::cout << "[Parent] Orchestrator completed. Child status: " << status << std::endl;
+  return status;
 }

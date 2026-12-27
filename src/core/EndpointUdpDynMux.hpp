@@ -170,6 +170,7 @@ private:
   std::shared_ptr<ResolverEndpoint> _PeerResolver;
 
   State _State = State::kNegotiating;
+  bool _SkipNextNegotiateSend = false;
   std::optional<boost::asio::ip::udp::endpoint> _Peer;
   std::chrono::steady_clock::time_point _LastSeen;
   std::chrono::steady_clock::time_point _LastPingSentTime;
