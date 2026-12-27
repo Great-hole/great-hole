@@ -9,6 +9,11 @@
 #include <optional>
 #include <utility>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/socket.h>
+#endif
+
 #include <boost/asio/buffer.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
@@ -38,6 +43,16 @@ auto UdpMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   try {
     _Socket.open(boost::asio::ip::udp::v6());
     _Socket.set_option(boost::asio::ip::v6_only(false));
+    if (_ReusePort) {
+#ifdef SO_REUSEPORT
+      int reuseVal = 1;
+      if (::setsockopt(_Socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuseVal, sizeof(reuseVal)) < 0) {
+        throw std::system_error(errno, std::system_category(), "setsockopt(SO_REUSEPORT)");
+      }
+#else
+      throw std::system_error(std::make_error_code(std::errc::operation_not_supported), "SO_REUSEPORT unsupported");
+#endif
+    }
     _Socket.bind(_Local);
     BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") bound at " << _Socket.local_endpoint();
   } catch (const boost::system::system_error& e) {

@@ -95,6 +95,8 @@ public:
   auto WriteBatchTo(boost::asio::ip::udp::endpoint peer, std::span<Packet> packets, Cancel& cancel)
       -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void SetReusePort(bool enable) noexcept { _ReusePort = enable; }
+  [[nodiscard]] auto IsReusePort() const noexcept -> bool { return _ReusePort; }
 
   auto GetName() const -> std::string override;
 
@@ -133,6 +135,7 @@ private:
 
   std::mt19937 _Prng;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  bool _ReusePort = false;
 };
 
 class UdpDynMux::Channel : public Endpoint {

@@ -1,4 +1,5 @@
 #include "LuaLibCommon.hpp"
+#include <optional>
 
 #include <memory>
 #include <stdexcept>
@@ -79,18 +80,38 @@ static const struct luaL_Reg kUdpMetatable[] = {{"__gc", SafeCall<LuaUdp::Gc>},
 
 static auto UdpNew(lua_State* L) -> int {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
-  switch (lua_gettop(L)) {
-  case 0:
-    LuaUdp::MakeShared(L, interface.GetExecutor());
-    break;
-  case 1: {
-    auto bind = boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v6(), (int)lua_tonumber(L, 1));
-    LuaUdp::MakeShared(L, interface.GetExecutor(), bind);
-    break;
+  const int top = lua_gettop(L);
+  bool reusePort = false;
+  std::optional<int> port;
+
+  if (top == 1 && lua_istable(L, 1)) {
+    lua_getfield(L, 1, "reuse_port");
+    if (!lua_isnil(L, -1)) {
+      reusePort = (lua_toboolean(L, -1) != 0);
+    }
+    lua_pop(L, 1);
+  } else if (top >= 1 && top <= 2) {
+    port = static_cast<int>(luaL_checkinteger(L, 1));
+    if (top == 2 && !lua_isnil(L, 2)) {
+      luaL_checktype(L, 2, LUA_TTABLE);
+      lua_getfield(L, 2, "reuse_port");
+      if (!lua_isnil(L, -1)) {
+        reusePort = (lua_toboolean(L, -1) != 0);
+      }
+      lua_pop(L, 1);
+    }
+  } else if (top > 2) {
+    throw std::runtime_error("udp: invalid arguments");
   }
-  default:
-    throw std::runtime_error("udp: not enough arguments");
+
+  std::shared_ptr<Udp>* created = nullptr;
+  if (port.has_value()) {
+    auto bind = boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v6(), *port);
+    created = LuaUdp::MakeShared(L, interface.GetExecutor(), bind);
+  } else {
+    created = LuaUdp::MakeShared(L, interface.GetExecutor());
   }
+  (*created)->SetReusePort(reusePort);
 
   luaL_getmetatable(L, LuaUdp::GetTypeTag());
   lua_setmetatable(L, -2);

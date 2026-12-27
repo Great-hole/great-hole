@@ -22,7 +22,8 @@ namespace gh {
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name) : Tun(executor, name, Options{}) {}
 
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name, Options options)
-    : _TunFileDescriptor(executor), _Name(name), _SendBufferBytes(options.SendBufferBytes) {}
+    : _TunFileDescriptor(executor), _Name(name), _SendBufferBytes(options.SendBufferBytes),
+      _MultiQueue(options.MultiQueue) {}
 
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name, int tunFd)
     : _TunFileDescriptor(executor), _Name(name) {
@@ -54,7 +55,7 @@ auto Tun::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   struct ifreq ifr{};
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
   std::strncpy(ifr.ifr_name, _Name.c_str(), IFNAMSIZ - 1);
-  ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+  ifr.ifr_flags = static_cast<int16_t>(IFF_TUN | IFF_NO_PI | (_MultiQueue ? IFF_MULTI_QUEUE : 0));
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
   if (::ioctl(tunFd, TUNSETIFF, static_cast<void*>(&ifr)) < 0) {
     const int savedErrno = errno;

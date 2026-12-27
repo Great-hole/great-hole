@@ -53,6 +53,11 @@ static auto TunNew(lua_State* L) -> int {
       options.SendBufferBytes = static_cast<int>(luaL_checkinteger(L, -1));
     }
     lua_pop(L, 1);
+    lua_getfield(L, 2, "multi_queue");
+    if (!lua_isnil(L, -1)) {
+      options.MultiQueue = (lua_toboolean(L, -1) != 0);
+    }
+    lua_pop(L, 1);
   }
 
   LuaTun::MakeShared(L, interface.GetExecutor(), name, options);

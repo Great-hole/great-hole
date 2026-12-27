@@ -37,6 +37,8 @@ foreach(suffix "" "-asan")
     )
   endif()
 
+  list(APPEND core_sources MultiQueueWorker.cpp)
+
   add_library(${target_core} STATIC ${core_sources})
 
   target_include_directories(${target_core} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

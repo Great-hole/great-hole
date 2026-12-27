@@ -17,6 +17,7 @@ public:
 
   struct Options {
     int SendBufferBytes = kDefaultSendBufferBytes;
+    bool MultiQueue = false;
   };
 
   Tun(boost::asio::any_io_executor executor, std::string const& name);
@@ -25,6 +26,8 @@ public:
 
   void SetSendBufferBytes(int bytes) noexcept { _SendBufferBytes = bytes; }
   [[nodiscard]] auto GetSendBufferBytes() const noexcept -> int { return _SendBufferBytes; }
+  void SetMultiQueue(bool enable) noexcept { _MultiQueue = enable; }
+  [[nodiscard]] auto IsMultiQueue() const noexcept -> bool { return _MultiQueue; }
 
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
@@ -40,6 +43,7 @@ private:
   boost::asio::posix::stream_descriptor _TunFileDescriptor;
   const std::string _Name;
   int _SendBufferBytes = kDefaultSendBufferBytes;
+  bool _MultiQueue = false;
 };
 
 } // namespace gh

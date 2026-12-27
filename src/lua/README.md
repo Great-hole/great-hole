@@ -8,11 +8,13 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 
 ### Lifecycle
 - `hole.wait_for_exit()`: Yields until the process receives a stop signal (e.g. `SIGINT` / `SIGTERM`).
+- `hole.worker_id` / `hole.worker_count`: 1-based queue index and total worker count when launched with `great-hole --workers N` (`-w N`, `0` = auto hardware concurrency).
+- `hole.derive_worker_psk(master_psk [, worker_id [, out_len]])` -> `string`: Derives a deterministic per-worker sub-PSK for multi-queue FEC/channel sharding.
 
 ### Endpoints & Transports
-- `hole.tun(name [, { send_buffer_bytes = int }])` -> `Tun` (`:start()`, `:stop()`, usable as an `Endpoint`)
+- `hole.tun(name [, { send_buffer_bytes = int, multi_queue = bool }])` -> `Tun` (`:start()`, `:stop()`, usable as an `Endpoint`)
 - `hole.tun_split_ip(name)` -> `TunSplitIp` (`:start()`, `:stop()`, `:create_channel(ips)`, `:remove_channel(ch)`)
-- `hole.udp([port])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
+- `hole.udp([port [, { reuse_port = bool }]])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
 - `hole.udp_mux_server([port])` -> `UdpMux` (`:start()`, `:stop()`, `:create_channel(id [, endpoint | host, port])`)
 - `hole.udp_dyn_mux([port])` -> `UdpDynMux` (`:start()`, `:stop()`, `:create_channel(psk16 [, endpoint | host, port])`, `:remove_channel(ch)`, `:set_channel_notification(notif)`)
 
