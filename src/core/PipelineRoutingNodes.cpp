@@ -42,7 +42,7 @@ auto FanInNode::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<E
     }
     auto [cancelFired, lockRes] = co_await Omni::Fiber::Select(
         Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(_Mutex, [](std::unique_ptr<Omni::Fiber::LockGuard> g) { return g; }));
+        Omni::Fiber::SelectPair(_Mutex, [](std::unique_ptr<Omni::Fiber::LockGuard> lockGuard) { return lockGuard; }));
     if (cancelFired) {
       co_return Error(AppErrorCategory::kOperationAborted);
     }
@@ -56,6 +56,33 @@ auto FanInNode::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<E
     co_return ErrorCode{};
   }
   co_return co_await output->Push(packet, cancel);
+}
+
+auto FanInNode::PushBatch(std::span<Packet> packets, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+  std::unique_ptr<Omni::Fiber::LockGuard> guard;
+  while (!guard) {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    auto [cancelFired, lockRes] = co_await Omni::Fiber::Select(
+        Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
+        Omni::Fiber::SelectPair(_Mutex, [](std::unique_ptr<Omni::Fiber::LockGuard> lockGuard) { return lockGuard; }));
+    if (cancelFired) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    if (lockRes.has_value()) {
+      guard = std::move(lockRes.value());
+    }
+  }
+
+  auto output = _Output;
+  if (!output) {
+    co_return ErrorCode{};
+  }
+  co_return co_await output->PushBatch(packets, cancel);
 }
 
 FanOutNode::FanOutNode(std::string name, bool isolateSecondaryErrors)

@@ -433,8 +433,7 @@ TEST(PipelineGraphTest, TapNodeAndFanOutErrorPropagationAndMarkClone) {
   manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
     std::vector<uint8_t> observed;
     auto sink = std::make_shared<RecordingSink>("sink");
-    auto tap = std::make_shared<TapNode>(
-        "tap", [&](const Packet& p) { observed.push_back(p.Data()[0]); }, sink);
+    auto tap = std::make_shared<TapNode>("tap", [&](const Packet& p) { observed.push_back(p.Data()[0]); }, sink);
 
     Cancel cancel;
     Packet pkt = MakePacket(0x77, 4);
@@ -472,5 +471,108 @@ TEST(PipelineGraphTest, TapNodeAndFanOutErrorPropagationAndMarkClone) {
 
   io.restart();
   io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, PacketReservedFrontSupportsStackedZeroCopyHeaders) {
+  EXPECT_GE(Packet::kReservedFront, 128U);
+  Packet pkt(64);
+  const uint8_t* originalPayloadEnd = pkt.Data().data() + pkt.DataSize();
+  std::ranges::fill(pkt.Data(), 0x5AU);
+
+  // Simulate stacked headers: FakeTcp IPv4+TCP (80B) + frame hdr (18B) + FEC hdr (16B) + DynMux (2B) = 116B.
+  std::array<uint8_t, 116> stackedHeaders{};
+  std::ranges::fill(stackedHeaders, 0xA5U);
+  pkt.PushFront(stackedHeaders);
+
+  EXPECT_EQ(pkt.DataSize(), 180U);
+  EXPECT_EQ(pkt.Data().data() + pkt.DataSize(), originalPayloadEnd);
+  EXPECT_EQ(pkt.Data()[0], 0xA5U);
+  EXPECT_EQ(pkt.Data()[116], 0x5AU);
+}
+
+TEST(PipelineGraphTest, PushBatchThroughFilterTapFanInAndEndpointSink) {
+  class SelectiveMinorErrorFilter final : public Filter {
+  public:
+    auto Pipe(Packet& pkt, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<std::error_code> override {
+      if (!pkt.Data().empty() && pkt.Data()[0] == 0xFFU) {
+        co_return Error(AppMinorErrorCategory::kInvalidPacketSession);
+      }
+      if (!pkt.Data().empty()) {
+        pkt.Data()[0] ^= 0x10U;
+      }
+      co_return ErrorCode{};
+    }
+  };
+
+  class BatchCountingEndpoint final : public Endpoint {
+  public:
+    [[nodiscard]] auto GetName() const -> std::string override { return "batch_ep"; }
+    auto Read(Packet& /*pkt*/, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      co_await cancel.GetFiberCancelEvent();
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    auto Write(Packet& pkt, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      ++SingleWriteCalls;
+      ReceivedFirstBytes.push_back(pkt.Data()[0]);
+      co_return ErrorCode{};
+    }
+    auto WriteBatch(std::span<Packet> packets, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      ++BatchWriteCalls;
+      for (const auto& pkt : packets) {
+        ReceivedFirstBytes.push_back(pkt.Data()[0]);
+      }
+      co_return ErrorCode{};
+    }
+
+    std::size_t SingleWriteCalls = 0;
+    std::size_t BatchWriteCalls = 0;
+    std::vector<uint8_t> ReceivedFirstBytes;
+
+  protected:
+    auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+    auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+  };
+
+  boost::asio::io_context ioContext;
+  Omni::Fiber::AsioExecutor executor(ioContext.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto outEp = std::make_shared<BatchCountingEndpoint>();
+    EXPECT_FALSE(co_await outEp->Start());
+
+    auto outNode = std::make_shared<EndpointNode>(outEp, "out_node");
+    auto fanIn = std::make_shared<FanInNode>("fan_in", outNode->GetOutputSink());
+    std::vector<uint8_t> tapped;
+    auto tap = std::make_shared<TapNode>("tap", [&](const Packet& pkt) { tapped.push_back(pkt.Data()[0]); }, fanIn);
+    std::vector<std::shared_ptr<Filter>> filters{std::make_shared<SelectiveMinorErrorFilter>()};
+    auto filterNode = std::make_shared<FilterNode>("filter", std::move(filters), false, tap);
+
+    std::vector<Packet> burst;
+    burst.push_back(MakePacket(0x01U, 10));
+    burst.push_back(MakePacket(0x02U, 20));
+    burst.push_back(MakePacket(0xFFU, 30)); // non-critical minor error -> dropped in FilterNode::PushBatch
+    burst.push_back(MakePacket(0x03U, 40));
+
+    Cancel cancel;
+    EXPECT_FALSE(co_await filterNode->PushBatch(burst, cancel));
+
+    const std::vector<uint8_t> expected{0x11U, 0x12U, 0x13U};
+    EXPECT_EQ(tapped, expected);
+    EXPECT_EQ(outEp->ReceivedFirstBytes, expected);
+    EXPECT_EQ(outEp->SingleWriteCalls, 0U);
+    EXPECT_EQ(outEp->BatchWriteCalls, 2U); // [0..2) before 0xFF drop, and [3..4) after 0xFF drop
+    EXPECT_EQ(outNode->GetTrafficStats().ForwardPackets, 3U);
+    EXPECT_EQ(outNode->GetTrafficStats().ForwardBytes, 70U);
+
+    EXPECT_FALSE(co_await outEp->Stop());
+    passed = true;
+    co_return;
+  });
+
+  ioContext.restart();
+  ioContext.run();
   EXPECT_TRUE(passed);
 }

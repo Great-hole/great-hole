@@ -17,7 +17,7 @@ namespace gh {
 
 namespace {
 struct LuaChannelTarget : public UdpDynMux::ChannelNotificationTarget {};
-LuaChannelTarget s_LuaChannelTarget;
+thread_local LuaChannelTarget s_LuaChannelTarget;
 } // namespace
 
 static void UdpDynMuxCreateChannel(lua_State* L) {
@@ -123,20 +123,37 @@ static const struct luaL_Reg kUdpDynMuxMetatable[] = {
 static auto UdpDynMuxNew(lua_State* L) -> int {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
   std::optional<int> port;
+  bool reusePort = false;
 
-  auto top = lua_gettop(L);
-  if (top == 1) {
-    port = (int)luaL_checknumber(L, 1);
-  } else if (top > 1) {
+  const int top = lua_gettop(L);
+  if (top == 1 && lua_istable(L, 1)) {
+    lua_getfield(L, 1, "reuse_port");
+    if (!lua_isnil(L, -1)) {
+      reusePort = (lua_toboolean(L, -1) != 0);
+    }
+    lua_pop(L, 1);
+  } else if (top >= 1 && top <= 2) {
+    port = static_cast<int>(luaL_checkinteger(L, 1));
+    if (top == 2 && !lua_isnil(L, 2)) {
+      luaL_checktype(L, 2, LUA_TTABLE);
+      lua_getfield(L, 2, "reuse_port");
+      if (!lua_isnil(L, -1)) {
+        reusePort = (lua_toboolean(L, -1) != 0);
+      }
+      lua_pop(L, 1);
+    }
+  } else if (top > 2) {
     throw std::runtime_error("udp_dyn_mux: too many arguments");
   }
 
+  std::shared_ptr<UdpDynMux>* created = nullptr;
   if (port.has_value()) {
     auto bind = boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v6(), *port);
-    LuaUdpDynMux::MakeShared(L, interface.GetExecutor(), bind);
+    created = LuaUdpDynMux::MakeShared(L, interface.GetExecutor(), bind);
   } else {
-    LuaUdpDynMux::MakeShared(L, interface.GetExecutor());
+    created = LuaUdpDynMux::MakeShared(L, interface.GetExecutor());
   }
+  (*created)->SetReusePort(reusePort);
 
   luaL_getmetatable(L, LuaUdpDynMux::GetTypeTag());
   lua_setmetatable(L, -2);

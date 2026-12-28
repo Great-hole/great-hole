@@ -505,3 +505,75 @@ TEST(UdpFiberTest, CreateChannelFromResolverEndpoint) {
   RunEventLoop(io);
   EXPECT_TRUE(testPassed);
 }
+
+TEST(UdpTest, WriteBatchDeliversBurstOverIpv4AndIpv6) {
+  boost::asio::io_context ioContext;
+  Omni::Fiber::AsioExecutor executor(ioContext.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+
+    auto senderUdp =
+        std::make_shared<Udp>(ioContext.get_executor(), boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v6(), 0));
+    EXPECT_FALSE(co_await senderUdp->Start());
+
+    // 1. IPv4 loopback peer (exercises dual-stack AF_INET6 v4-mapped normalization in sendmmsg)
+    boost::asio::ip::udp::socket rawReceiverV4(
+        ioContext, boost::asio::ip::udp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+    auto chV4 = co_await senderUdp->CreateChannel(rawReceiverV4.local_endpoint());
+    EXPECT_NE(chV4, nullptr);
+
+    // 2. IPv6 loopback peer
+    boost::asio::ip::udp::socket rawReceiverV6(
+        ioContext, boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto chV6 = co_await senderUdp->CreateChannel(rawReceiverV6.local_endpoint());
+    EXPECT_NE(chV6, nullptr);
+
+    constexpr std::size_t kBurstSize = 10;
+    Cancel cancel;
+
+    auto verifyBurst = [&](std::shared_ptr<Udp::UdpChannel> ch,
+                           boost::asio::ip::udp::socket& rxSock) -> Omni::Fiber::Coroutine<void> {
+      std::vector<Packet> burst;
+      burst.reserve(kBurstSize);
+      for (std::size_t idx = 0; idx < kBurstSize; ++idx) {
+        Packet pkt(32);
+        std::ranges::fill(pkt.Data(), static_cast<uint8_t>(0x30U + idx));
+        burst.push_back(std::move(pkt));
+      }
+
+      EXPECT_FALSE(co_await ch->WriteBatch(burst, cancel));
+
+      for (std::size_t idx = 0; idx < kBurstSize; ++idx) {
+        std::array<uint8_t, 64> rxBuf{};
+        boost::asio::ip::udp::endpoint from;
+        auto [rxErr, bytes] =
+            co_await rxSock.async_receive_from(boost::asio::buffer(rxBuf), from, Omni::Fiber::AsioUseFiber);
+        EXPECT_FALSE(rxErr);
+        EXPECT_EQ(bytes, 32U);
+        EXPECT_EQ(rxBuf[0], static_cast<uint8_t>(0x30U + idx));
+      }
+      co_return;
+    };
+
+    co_await verifyBurst(chV4, rawReceiverV4);
+    co_await verifyBurst(chV6, rawReceiverV6);
+
+    co_await senderUdp->RemoveChannel(rawReceiverV4.local_endpoint());
+    co_await senderUdp->RemoveChannel(rawReceiverV6.local_endpoint());
+    rawReceiverV4.close();
+    rawReceiverV6.close();
+
+    EXPECT_FALSE(co_await senderUdp->Stop());
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  ioContext.restart();
+  ioContext.run();
+  EXPECT_TRUE(testPassed);
+}

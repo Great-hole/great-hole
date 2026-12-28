@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -12,7 +13,12 @@
 #include <memory>
 #include <random>
 #include <ranges>
+#include <span>
 #include <utility>
+
+#ifdef __linux__
+#include <sys/socket.h>
+#endif
 
 #include <boost/asio/buffer.hpp>
 #include <boost/lexical_cast.hpp>
@@ -238,6 +244,27 @@ auto UdpDynMux::Channel::Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::C
   co_return co_await _Parent.WriteTo(_Peer.value(), packet, cancel);
 }
 
+auto UdpDynMux::Channel::WriteBatch(std::span<Packet> packets, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (cancel.IsTriggered() || ServiceBase::_State != ServiceBase::State::kRunning) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  if (_State != State::kRunning || !_Peer.has_value() || _RemoteRxId == 0) {
+    co_return Error(AppMinorErrorCategory::kInvalidPacketSession);
+  }
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+  for (const auto& packet : packets) {
+    if (packet._Offset < 2) {
+      co_return Error(AppErrorCategory::kInvalidPacketReserved);
+    }
+  }
+  for (auto& packet : packets) {
+    packet.PushFront(_RemoteRxId);
+  }
+  co_return co_await _Parent.WriteBatchTo(_Peer.value(), packets, cancel);
+}
+
 auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer, Packet& packet)
     -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
   auto now = std::chrono::steady_clock::now();
@@ -409,6 +436,16 @@ auto UdpDynMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   try {
     _Socket.open(boost::asio::ip::udp::v6());
     _Socket.set_option(boost::asio::ip::v6_only(false));
+    if (_ReusePort) {
+#ifdef SO_REUSEPORT
+      int reuseVal = 1;
+      if (::setsockopt(_Socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuseVal, sizeof(reuseVal)) < 0) {
+        throw std::system_error(errno, std::system_category(), "setsockopt(SO_REUSEPORT)");
+      }
+#else
+      throw std::system_error(std::make_error_code(std::errc::operation_not_supported), "SO_REUSEPORT unsupported");
+#endif
+    }
     _Socket.bind(_Local);
     _Local = _Socket.local_endpoint();
     BOOST_LOG_TRIVIAL(info) << GetName() << " bound at " << _Local;
@@ -641,6 +678,79 @@ auto UdpDynMux::WriteTo(boost::asio::ip::udp::endpoint peer, Packet& packet, Can
       co_await _Socket.async_send_to(boost::asio::const_buffer(packet), peer, cancel.AsioSlot()());
   assert(err || bytes_transferred == packet._Length);
   co_return err;
+}
+
+auto UdpDynMux::WriteBatchTo(boost::asio::ip::udp::endpoint peer, std::span<Packet> packets, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (cancel.IsTriggered()) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+#ifdef __linux__
+  constexpr std::size_t kMaxMmsgBatch = 64;
+  boost::asio::ip::udp::endpoint wirePeer =
+      peer.address().is_v4()
+          ? boost::asio::ip::udp::endpoint(
+                boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped, peer.address().to_v4()), peer.port())
+          : peer;
+  std::array<struct iovec, kMaxMmsgBatch> iovs{};
+  std::array<struct mmsghdr, kMaxMmsgBatch> msgs{};
+
+  std::size_t sent = 0;
+  while (sent < packets.size()) {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    const std::size_t chunk = std::min(kMaxMmsgBatch, packets.size() - sent);
+    for (std::size_t idx = 0; idx < chunk; ++idx) {
+      auto span = packets[sent + idx].Data();
+      iovs.at(idx).iov_base = span.data();
+      iovs.at(idx).iov_len = span.size();
+      msgs.at(idx) = {};
+      msgs.at(idx).msg_hdr.msg_name = wirePeer.data();
+      msgs.at(idx).msg_hdr.msg_namelen = static_cast<socklen_t>(wirePeer.size());
+      msgs.at(idx).msg_hdr.msg_iov = &iovs.at(idx);
+      msgs.at(idx).msg_hdr.msg_iovlen = 1;
+    }
+
+    const int sentCount =
+        ::sendmmsg(_Socket.native_handle(), msgs.data(), static_cast<unsigned int>(chunk), MSG_DONTWAIT);
+    if (sentCount > 0) {
+      sent += static_cast<std::size_t>(sentCount);
+      continue;
+    }
+    if (sentCount < 0 && errno == EINTR) {
+      continue;
+    }
+    if (sentCount < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      auto err = co_await WriteTo(peer, packets[sent], cancel);
+      if (err) {
+        co_return err;
+      }
+      ++sent;
+      continue;
+    }
+    if (sentCount < 0) {
+      co_return ErrorCode(errno, std::system_category());
+    }
+    auto err = co_await WriteTo(peer, packets[sent], cancel);
+    if (err) {
+      co_return err;
+    }
+    ++sent;
+  }
+  co_return ErrorCode{};
+#else
+  for (auto& packet : packets) {
+    auto err = co_await WriteTo(peer, packet, cancel);
+    if (err) {
+      co_return err;
+    }
+  }
+  co_return ErrorCode{};
+#endif
 }
 
 auto UdpDynMux::CheckRateLimit(const boost::asio::ip::udp::endpoint& peer) -> bool {

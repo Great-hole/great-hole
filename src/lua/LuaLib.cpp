@@ -5,7 +5,13 @@
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
 #include "LuaInterface.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
+
 #include "LuaLibCommon.hpp"
+#include "MultiQueueWorker.hpp"
 
 namespace gh {
 
@@ -16,6 +22,33 @@ static void HoleWaitForExit(lua_State* L) {
     co_await interface.GetStopApplication().GetFiberCancelEvent();
     co_return 0;
   });
+}
+
+static auto HoleDeriveWorkerPsk(lua_State* lua) -> int {
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(lua, lua_upvalueindex(1)));
+  const int top = lua_gettop(lua);
+  if (top < 1 || top > 3) {
+    throw std::runtime_error("derive_worker_psk: expected (master_psk [, worker_id [, out_len]])");
+  }
+  std::size_t keyLen = 0;
+  const char* keyPtr = luaL_checklstring(lua, 1, &keyLen);
+  if (keyPtr == nullptr || keyLen == 0U) {
+    throw std::runtime_error("derive_worker_psk: master_psk must not be empty");
+  }
+  uint32_t workerId = interface.GetWorkerId();
+  if (top >= 2 && !lua_isnil(lua, 2)) {
+    workerId = static_cast<uint32_t>(luaL_checkinteger(lua, 2));
+  }
+  std::size_t outLen = keyLen;
+  if (top == 3 && !lua_isnil(lua, 3)) {
+    outLen = static_cast<std::size_t>(luaL_checkinteger(lua, 3));
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  const auto masterSpan = std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(keyPtr), keyLen);
+  const auto derived = DeriveWorkerSubkey(masterSpan, workerId, outLen);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  lua_pushlstring(lua, reinterpret_cast<const char*>(derived.data()), derived.size());
+  return 1;
 }
 
 static auto HoleOpen(lua_State* L) -> int {
@@ -30,6 +63,14 @@ static auto HoleOpen(lua_State* L) -> int {
   lua_pushlightuserdata(L, &interface);
   lua_pushcclosure(L, SafeYield<HoleWaitForExit>, 1);
   lua_setfield(L, -2, "wait_for_exit");
+
+  lua_pushinteger(L, static_cast<lua_Integer>(interface.GetWorkerId()));
+  lua_setfield(L, -2, "worker_id");
+  lua_pushinteger(L, static_cast<lua_Integer>(interface.GetWorkerCount()));
+  lua_setfield(L, -2, "worker_count");
+  lua_pushlightuserdata(L, &interface);
+  lua_pushcclosure(L, SafeCall<HoleDeriveWorkerPsk>, 1);
+  lua_setfield(L, -2, "derive_worker_psk");
 
   // Register all other sub-units
   RegisterFilter(L, interface);

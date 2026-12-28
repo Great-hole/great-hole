@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 
 #include <boost/asio.hpp>
 
@@ -91,7 +92,11 @@ public:
   auto RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(boost::asio::ip::udp::endpoint peer, Packet& packet, Cancel& cancel)
       -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto WriteBatchTo(boost::asio::ip::udp::endpoint peer, std::span<Packet> packets, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void SetReusePort(bool enable) noexcept { _ReusePort = enable; }
+  [[nodiscard]] auto IsReusePort() const noexcept -> bool { return _ReusePort; }
 
   auto GetName() const -> std::string override;
 
@@ -130,6 +135,7 @@ private:
 
   std::mt19937 _Prng;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  bool _ReusePort = false;
 };
 
 class UdpDynMux::Channel : public Endpoint {
@@ -160,6 +166,7 @@ public:
 
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto WriteBatch(std::span<Packet> packets, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
   UdpDynMux& _Parent;

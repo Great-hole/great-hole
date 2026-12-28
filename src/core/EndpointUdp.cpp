@@ -1,12 +1,19 @@
 #include "EndpointUdp.hpp"
 
+#include <array>
 #include <cassert>
+#include <cerrno>
 #include <expected>
 #include <format>
 #include <map>
 #include <memory>
+#include <span>
 #include <tuple>
 #include <utility>
+
+#ifdef __linux__
+#include <sys/socket.h>
+#endif
 
 #include <boost/asio/buffer.hpp>
 #include <boost/lexical_cast.hpp>
@@ -38,6 +45,16 @@ auto Udp::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   try {
     _Socket.open(boost::asio::ip::udp::v6());
     _Socket.set_option(boost::asio::ip::v6_only(false));
+    if (_ReusePort) {
+#ifdef SO_REUSEPORT
+      int reuseVal = 1;
+      if (::setsockopt(_Socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuseVal, sizeof(reuseVal)) < 0) {
+        throw std::system_error(errno, std::system_category(), "setsockopt(SO_REUSEPORT)");
+      }
+#else
+      throw std::system_error(std::make_error_code(std::errc::operation_not_supported), "SO_REUSEPORT unsupported");
+#endif
+    }
     _Socket.bind(_Local);
     BOOST_LOG_TRIVIAL(info) << "udp(" << this << ") bound at " << _Socket.local_endpoint();
   } catch (const boost::system::system_error& e) {
@@ -163,14 +180,88 @@ auto Udp::ReadLoop() -> Omni::Fiber::Coroutine<void> {
   }
 }
 
-auto Udp::WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel& c)
+auto Udp::WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel& cancel)
     -> Omni::Fiber::Coroutine<ErrorCode> {
-  if (c.IsTriggered()) {
+  if (cancel.IsTriggered()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
-  auto [err, bytes_transferred] = co_await _Socket.async_send_to(boost::asio::const_buffer(p), peer, c.AsioSlot()());
+  auto [err, bytes_transferred] =
+      co_await _Socket.async_send_to(boost::asio::const_buffer(p), peer, cancel.AsioSlot()());
   assert(err || bytes_transferred == p._Length);
   co_return err;
+}
+
+auto Udp::WriteBatchTo(boost::asio::ip::udp::endpoint const& peer, std::span<Packet> packets, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (cancel.IsTriggered()) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+#ifdef __linux__
+  constexpr std::size_t kMaxMmsgBatch = 64;
+  boost::asio::ip::udp::endpoint wirePeer =
+      peer.address().is_v4()
+          ? boost::asio::ip::udp::endpoint(
+                boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped, peer.address().to_v4()), peer.port())
+          : peer;
+  std::array<struct iovec, kMaxMmsgBatch> iovs{};
+  std::array<struct mmsghdr, kMaxMmsgBatch> msgs{};
+
+  std::size_t sent = 0;
+  while (sent < packets.size()) {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    const std::size_t chunk = std::min(kMaxMmsgBatch, packets.size() - sent);
+    for (std::size_t idx = 0; idx < chunk; ++idx) {
+      auto span = packets[sent + idx].Data();
+      iovs.at(idx).iov_base = span.data();
+      iovs.at(idx).iov_len = span.size();
+      msgs.at(idx) = {};
+      msgs.at(idx).msg_hdr.msg_name = wirePeer.data();
+      msgs.at(idx).msg_hdr.msg_namelen = static_cast<socklen_t>(wirePeer.size());
+      msgs.at(idx).msg_hdr.msg_iov = &iovs.at(idx);
+      msgs.at(idx).msg_hdr.msg_iovlen = 1;
+    }
+
+    const int sentCount =
+        ::sendmmsg(_Socket.native_handle(), msgs.data(), static_cast<unsigned int>(chunk), MSG_DONTWAIT);
+    if (sentCount > 0) {
+      sent += static_cast<std::size_t>(sentCount);
+      continue;
+    }
+    if (sentCount < 0 && errno == EINTR) {
+      continue;
+    }
+    if (sentCount < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      auto err = co_await WriteTo(peer, packets[sent], cancel);
+      if (err) {
+        co_return err;
+      }
+      ++sent;
+      continue;
+    }
+    if (sentCount < 0) {
+      co_return ErrorCode(errno, std::system_category());
+    }
+    auto err = co_await WriteTo(peer, packets[sent], cancel);
+    if (err) {
+      co_return err;
+    }
+    ++sent;
+  }
+  co_return ErrorCode{};
+#else
+  for (auto& packet : packets) {
+    auto err = co_await WriteTo(peer, packet, cancel);
+    if (err) {
+      co_return err;
+    }
+  }
+  co_return ErrorCode{};
+#endif
 }
 
 // ==================== UdpChannel ====================
@@ -220,6 +311,10 @@ auto Udp::UdpChannel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<Error
 
 auto Udp::UdpChannel::Write(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return co_await _Parent.WriteTo(_Peer, p, c);
+}
+
+auto Udp::UdpChannel::WriteBatch(std::span<Packet> packets, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await _Parent.WriteBatchTo(_Peer, packets, cancel);
 }
 
 } // namespace gh

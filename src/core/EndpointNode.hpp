@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "Cancel.hpp"
@@ -48,6 +49,7 @@ private:
 
     [[nodiscard]] auto GetName() const -> std::string override { return _Owner->_Name + ":out"; }
     auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+    auto PushBatch(std::span<Packet> packets, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   private:
     std::shared_ptr<EndpointNode> _Owner;

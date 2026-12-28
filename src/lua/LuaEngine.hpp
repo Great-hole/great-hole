@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include <boost/asio/any_io_executor.hpp>
 #include <lua.hpp>
 
@@ -10,8 +12,10 @@ namespace gh {
 
 class LuaEngine {
 public:
-  LuaEngine(boost::asio::any_io_executor executor, Cancel& stopApplication)
-      : _Interface(executor, stopApplication), _LuaState(luaL_newstate(), [](lua_State* L) -> void { lua_close(L); }) {
+  LuaEngine(boost::asio::any_io_executor executor, Cancel& stopApplication, uint32_t workerId = 1,
+            uint32_t workerCount = 1)
+      : _Interface(std::move(executor), stopApplication, workerId, workerCount),
+        _LuaState(luaL_newstate(), [](lua_State* L) -> void { lua_close(L); }) {
     luaL_openlibs(_LuaState.get());
   }
 

@@ -33,19 +33,34 @@ static void TunStop(lua_State* L) {
 
 static const struct luaL_Reg kEndpointMetatable[] = {{"__gc", SafeCall<LuaEndpoint::Gc>}, {nullptr, nullptr}};
 
-static const struct luaL_Reg kTunMetatable[] = {{"__gc", SafeCall<LuaTun::Gc>},
-                                                {"start", SafeYield<TunStart>},
-                                                {"stop", SafeYield<TunStop>},
-                                                {nullptr, nullptr}};
+static const struct luaL_Reg kTunMetatable[] = {
+    {"__gc", SafeCall<LuaTun::Gc>}, {"start", SafeYield<TunStart>}, {"stop", SafeYield<TunStop>}, {nullptr, nullptr}};
 
 static auto TunNew(lua_State* L) -> int {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
 
-  if (lua_gettop(L) != 1) {
-    throw std::runtime_error("tun: not enough arguments");
+  const int top = lua_gettop(L);
+  if (top < 1 || top > 2) {
+    throw std::runtime_error("tun: expected (name [, options])");
   }
 
-  LuaTun::MakeShared(L, interface.GetExecutor(), lua_tostring(L, 1));
+  const char* name = luaL_checkstring(L, 1);
+  Tun::Options options{};
+  if (top == 2) {
+    luaL_checktype(L, 2, LUA_TTABLE);
+    lua_getfield(L, 2, "send_buffer_bytes");
+    if (!lua_isnil(L, -1)) {
+      options.SendBufferBytes = static_cast<int>(luaL_checkinteger(L, -1));
+    }
+    lua_pop(L, 1);
+    lua_getfield(L, 2, "multi_queue");
+    if (!lua_isnil(L, -1)) {
+      options.MultiQueue = (lua_toboolean(L, -1) != 0);
+    }
+    lua_pop(L, 1);
+  }
+
+  LuaTun::MakeShared(L, interface.GetExecutor(), name, options);
   luaL_getmetatable(L, LuaTun::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;
