@@ -24,3 +24,20 @@ add_custom_command(TARGET windivert_test POST_BUILD
 )
 
 gtest_discover_tests(windivert_test)
+
+add_executable(windivert_faketcp_carrier_test TestEndpointWinDivertFakeTcpCarrier.cpp FakeWinDivert.cpp)
+target_include_directories(windivert_faketcp_carrier_test PRIVATE "${windivert_SOURCE_DIR}/include")
+target_link_libraries(windivert_faketcp_carrier_test PRIVATE
+  great-hole-core-asan
+  GTest::gtest_main
+)
+target_compile_options(windivert_faketcp_carrier_test PRIVATE -fsanitize=address)
+target_link_options(windivert_faketcp_carrier_test PRIVATE -fsanitize=address)
+
+add_custom_command(TARGET windivert_faketcp_carrier_test POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "$<TARGET_FILE:fake_windivert>"
+    "$<TARGET_FILE_DIR:windivert_faketcp_carrier_test>/WinDivert.dll"
+)
+
+gtest_discover_tests(windivert_faketcp_carrier_test)

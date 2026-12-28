@@ -38,6 +38,12 @@ target_compile_options(packet_builder_test PRIVATE -fsanitize=address)
 target_link_options(packet_builder_test PRIVATE -fsanitize=address)
 gtest_discover_tests(packet_builder_test)
 
+add_executable(windivert_faketcp_filter_test TestWinDivertFakeTcpFilter.cpp)
+target_link_libraries(windivert_faketcp_filter_test PRIVATE great-hole-core-asan GTest::gtest_main)
+target_compile_options(windivert_faketcp_filter_test PRIVATE -fsanitize=address)
+target_link_options(windivert_faketcp_filter_test PRIVATE -fsanitize=address)
+gtest_discover_tests(windivert_faketcp_filter_test)
+
 add_executable(pipeline_graph_test TestPipelineGraph.cpp)
 target_link_libraries(pipeline_graph_test PRIVATE great-hole-core-asan GTest::gtest_main)
 target_compile_options(pipeline_graph_test PRIVATE -fsanitize=address)
