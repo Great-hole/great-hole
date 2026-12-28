@@ -10,7 +10,7 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.wait_for_exit()`: Yields until the process receives a stop signal (e.g. `SIGINT` / `SIGTERM`).
 
 ### Endpoints & Transports
-- `hole.tun(name)` -> `Tun` (`:start()`, `:stop()`, usable as an `Endpoint`)
+- `hole.tun(name [, { send_buffer_bytes = int }])` -> `Tun` (`:start()`, `:stop()`, usable as an `Endpoint`; omit or pass `nil` to keep the system default)
 - `hole.tun_split_ip(name)` -> `TunSplitIp` (`:start()`, `:stop()`, `:create_channel(ips)`, `:remove_channel(ch)`)
 - `hole.udp([port])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
 - `hole.udp_mux_server([port])` -> `UdpMux` (`:start()`, `:stop()`, `:create_channel(id [, endpoint | host, port])`)

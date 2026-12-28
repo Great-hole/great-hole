@@ -6,7 +6,7 @@ The `core` module provides the foundational building blocks for the GreatHole VP
 
 ### 1. Endpoints (`Endpoint.hpp`)
 Endpoints abstract data sources and sinks. They represent network interfaces, sockets, or protocols that can read and write packets.
-- **`EndpointTun`**: Integrates with Linux/Android virtual TUN devices for intercepting IP traffic.
+- **`EndpointTun`**: Integrates with Linux/Android virtual TUN devices (`Tun::Options` supports optional `TUNSETSNDBUF` via `std::optional<int>`, defaulting to `std::nullopt` / system default, with a loop-complete `Write`).
 - **`EndpointTunSplitIp`**: Routes traffic between a virtual TUN device and multiple channels based on destination IP address routing rules.
 - **`EndpointUdp`**: Standard UDP socket endpoint.
 - **`EndpointUdpMux`**: A static multiplexed UDP endpoint supporting multiple virtual channels over a single UDP socket.

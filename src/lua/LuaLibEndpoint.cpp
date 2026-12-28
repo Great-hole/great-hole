@@ -1,5 +1,6 @@
 #include "LuaLibCommon.hpp"
 
+#include <limits>
 #include <memory>
 #include <stdexcept>
 
@@ -41,11 +42,28 @@ static const struct luaL_Reg kTunMetatable[] = {{"__gc", SafeCall<LuaTun::Gc>},
 static auto TunNew(lua_State* L) -> int {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
 
-  if (lua_gettop(L) != 1) {
-    throw std::runtime_error("tun: not enough arguments");
+  const int top = lua_gettop(L);
+  if (top < 1 || top > 2) {
+    throw std::runtime_error("tun: expected (name [, options])");
   }
 
-  LuaTun::MakeShared(L, interface.GetExecutor(), lua_tostring(L, 1));
+  const char* name = luaL_checkstring(L, 1);
+  Tun::Options options{};
+  if (top == 2) {
+    luaL_checktype(L, 2, LUA_TTABLE);
+    lua_getfield(L, 2, "send_buffer_bytes");
+    if (!lua_isnil(L, -1)) {
+      const lua_Integer sendBufferBytes = luaL_checkinteger(L, -1);
+      if (sendBufferBytes <= 0 || sendBufferBytes > std::numeric_limits<int>::max()) {
+        lua_pop(L, 1);
+        throw std::runtime_error("tun: send_buffer_bytes must be a positive 32-bit integer");
+      }
+      options.SendBufferBytes = static_cast<int>(sendBufferBytes);
+    }
+    lua_pop(L, 1);
+  }
+
+  LuaTun::MakeShared(L, interface.GetExecutor(), name, options);
   luaL_getmetatable(L, LuaTun::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;

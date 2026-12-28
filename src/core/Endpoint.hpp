@@ -31,7 +31,7 @@ public:
 
 class Endpoint : public EndpointMixin, public EndpointInput, public EndpointOutput {
 public:
-  virtual ~Endpoint() = default;
+  ~Endpoint() override = default;
 };
 
 } // namespace gh

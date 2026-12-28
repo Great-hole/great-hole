@@ -1,5 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <string>
+
 #include <boost/asio.hpp>
 #include <boost/asio/posix/basic_descriptor.hpp>
 
@@ -9,20 +12,31 @@ namespace gh {
 
 class Tun : public Endpoint {
 public:
-  Tun(boost::asio::any_io_executor executor, std::string const& name);
-  Tun(boost::asio::any_io_executor executor, std::string const& name, int fd);
+  struct Options {
+    // std::nullopt keeps the system default TUN send buffer (no TUNSETSNDBUF ioctl).
+    std::optional<int> SendBufferBytes;
+  };
 
-  auto Read(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
-  auto Write(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  Tun(boost::asio::any_io_executor executor, std::string const& name);
+  Tun(boost::asio::any_io_executor executor, std::string const& name, Options options);
+  Tun(boost::asio::any_io_executor executor, std::string const& name, int tunFd);
+  Tun(boost::asio::any_io_executor executor, std::string const& name, int tunFd, Options options);
+
+  void SetSendBufferBytes(std::optional<int> bytes) noexcept { _SendBufferBytes = bytes; }
+  [[nodiscard]] auto GetSendBufferBytes() const noexcept -> std::optional<int> { return _SendBufferBytes; }
+
+  auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 protected:
-  auto GetName() const -> std::string override;
+  [[nodiscard]] auto GetName() const -> std::string override;
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
   boost::asio::posix::stream_descriptor _TunFileDescriptor;
   const std::string _Name;
+  std::optional<int> _SendBufferBytes;
 };
 
 } // namespace gh
