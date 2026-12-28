@@ -36,7 +36,7 @@ public:
 
   void PushEndpoint(std::shared_ptr<Endpoint> endpoint) { _Endpoints.push(std::move(endpoint)); }
   void PushUdpDynMux(std::shared_ptr<UdpDynMux> udpDynMux) { _UdpDynMuxes.push(std::move(udpDynMux)); }
-  void SetFilters(std::vector<std::shared_ptr<Filter>> filters) { _Filters = std::move(filters); }
+  void SetFilter(std::shared_ptr<Filter> filter) { _Filter = std::move(filter); }
 
   auto CreateEndpoint(boost::asio::any_io_executor /*executor*/) -> std::shared_ptr<Endpoint> override {
     if (_Endpoints.empty()) {
@@ -56,9 +56,7 @@ public:
     return RoutingMode::CreateUdpDynMux(std::move(executor));
   }
 
-  auto CreateFilters(std::vector<char> /*encryptionKey*/) -> std::vector<std::shared_ptr<Filter>> override {
-    return _Filters;
-  }
+  auto CreateFilter(std::vector<char> /*encryptionKey*/) -> std::shared_ptr<Filter> override { return _Filter; }
 
   auto SelectOutput(const ConnectionTracker::ConnectionKey& key)
       -> std::optional<ConnectionTracker::Selector::Action> override {
@@ -82,7 +80,7 @@ public:
 private:
   std::queue<std::shared_ptr<Endpoint>> _Endpoints;
   std::queue<std::shared_ptr<UdpDynMux>> _UdpDynMuxes;
-  std::vector<std::shared_ptr<Filter>> _Filters;
+  std::shared_ptr<Filter> _Filter;
   SelectOutputCallback _SelectOutput;
   SelectInputCallback _SelectInput;
 };

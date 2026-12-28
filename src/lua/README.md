@@ -20,7 +20,7 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.filter_xor(key)` -> `Filter` (XOR key must be at least 32 bytes).
 
 ### VPN Server
-- `hole.vpn_server(tun_split, udp_dyn_mux [, filters])` -> `VpnServer`
+- `hole.vpn_server(tun_split, udp_dyn_mux [, filter])` -> `VpnServer`
   - `vpn:start()` / `vpn:stop()`
   - `vpn:register_peer(psk16, { ip1, ip2, ... })`
   - `vpn:unregister_peer(psk16)`
@@ -53,8 +53,8 @@ Single-caller adapter around an `Endpoint` (no internal mutex or queue).
 - `hole.is_endpoint(value)` -> `boolean`
 - `hole.is_endpoint_node(value)` -> `boolean`
 
-#### `hole.filter_node(name, filters, next_node [, reverse])` -> `PipelineNode`
-Applies a single `Filter` or an array `{ f1, f2, ... }` inline before forwarding to `next_node` (`PipelineNode` or `EndpointNode`). Set `reverse = true` to apply filters in reverse order.
+#### `hole.filter_node(name, filter, next_node)` -> `PipelineNode`
+Applies a single `Filter` inline before forwarding to `next_node` (`PipelineNode` or `EndpointNode`).
 - `node:name()` -> `string`
 
 #### `hole.fan_in(name [, output_node])` -> `FanInNode`
@@ -71,16 +71,16 @@ Broadcast / Tee `1 -> N` node (`isolate_secondary_errors` defaults to `true`).
 
 ### 2. High-Level Helpers (`init.lua`)
 
-#### `hole.chain(filters, target [, opts])` -> `PipelineNode`
-Wraps `target` with `hole.filter_node` if `filters` is non-empty; otherwise returns `target` (or `target:sink()` if `target` is an `EndpointNode`). `opts` supports `{ name = string, reverse = boolean }`.
+#### `hole.chain(filter, target [, opts])` -> `PipelineNode`
+Wraps `target` with `hole.filter_node` if `filter` is non-nil; otherwise returns `target` (or `target:sink()` if `target` is an `EndpointNode`). `opts` supports `{ name = string }`.
 
 #### `graph:connect(a, b [, opts])` -> `{ a = EndpointNode, b = EndpointNode, detach = function() }`
-Creates a bidirectional link between two endpoints (or existing `EndpointNode`s). When `opts.filters` is provided, filters are applied forward on `a -> b` and in reverse on `b -> a`.
-- `opts`: `{ filters = { ... }, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
+Creates a bidirectional link between two endpoints (or existing `EndpointNode`s). When `opts.filter` is provided, it is applied on both `a -> b` and `b -> a`.
+- `opts`: `{ filter = Filter, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`
-Attaches a unidirectional path `src -> [filters] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.
-- `opts`: `{ filters = { ... }, reverse = boolean, name = string, dst_name = string, filter_name = string }`
+Attaches a unidirectional path `src -> [filter] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.
+- `opts`: `{ filter = Filter, name = string, dst_name = string, filter_name = string }`
 
 ---
 
@@ -92,7 +92,7 @@ local g = hole.graph("udp-bridge")
 g:start()
 
 local link = g:connect(c1, c2, {
-  filters = { xor_filter },
+  filter = xor_filter,
   name_a = "c1",
   name_b = "c2",
 })
@@ -112,12 +112,12 @@ local ch2_node = hole.endpoint_node(ch2, "ch2")
 
 local tun_in = hole.fan_in("tun-in", tun_node)
 local tee = hole.fan_out("broadcast")
-tee:add_target(hole.filter_node("xor-1", { xor_filter }, ch1_node), true)
-tee:add_target(hole.filter_node("xor-2", { xor_filter }, ch2_node), false)
+tee:add_target(hole.filter_node("xor-1", xor_filter, ch1_node), true)
+tee:add_target(hole.filter_node("xor-2", xor_filter, ch2_node), false)
 
 g:attach(tun_node, tee)
-g:attach(ch1_node, hole.filter_node("xor-1-rev", { xor_filter }, tun_in, true))
-g:attach(ch2_node, hole.filter_node("xor-2-rev", { xor_filter }, tun_in, true))
+g:attach(ch1_node, hole.filter_node("xor-1-rev", xor_filter, tun_in))
+g:attach(ch2_node, hole.filter_node("xor-2-rev", xor_filter, tun_in))
 
 local snap = g:snapshot()
 local stats = tun_node:stats()

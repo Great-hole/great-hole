@@ -43,7 +43,7 @@ Defined in `LuaLibCommon.hpp`:
 ## 3. Two-Layer `PipelineGraph` Binding (`LuaLibPipelineGraph.cpp` + `init.lua`)
 
 ### C++ Primitive Layer
-- Registers constructors (`hole.graph`, `hole.endpoint_node`, `hole.is_endpoint_node`, `hole.filter_node`, `hole.fan_in`, `hole.fan_out`) and metatables for `Hole.graph`, `Hole.endpoint-node`, `Hole.pipeline-node`, `Hole.fan-in`, and `Hole.fan-out`.
+- Registers constructors (`hole.graph`, `hole.endpoint_node`, `hole.is_endpoint_node`, `hole.filter_node` for single-filter `FilterNode(name, filter, next)`, `hole.fan_in`, `hole.fan_out`) and metatables for `Hole.graph`, `Hole.endpoint-node`, `Hole.pipeline-node`, `Hole.fan-in`, and `Hole.fan-out`.
 - `PushGraphSnapshot` converts `Interface::GraphSnapshot` into `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } }` and is shared between `graph:snapshot()` and `vpn_server:snapshot()`.
 
 ### `init.lua` Extension Mechanism

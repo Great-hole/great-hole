@@ -22,7 +22,7 @@ namespace gh {
 class VpnServer : public RpcServiceBase, public UdpDynMux::ChannelNotification {
 public:
   VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<UdpDynMux> udpDynMux,
-            std::vector<std::shared_ptr<Filter>> filters = {});
+            std::shared_ptr<Filter> filter = {});
   ~VpnServer() override;
 
   VpnServer(const VpnServer&) = delete;
@@ -59,7 +59,7 @@ private:
 
   std::shared_ptr<EndpointTunSplitIp> _TunSplit;
   std::shared_ptr<UdpDynMux> _UdpDynMux;
-  std::vector<std::shared_ptr<Filter>> _Filters;
+  std::shared_ptr<Filter> _Filter;
   std::shared_ptr<PipelineGraph> _Graph;
 
   std::map<UdpDynMux::PskType, std::shared_ptr<Endpoint>> _Endpoints;

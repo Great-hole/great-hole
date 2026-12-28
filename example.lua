@@ -12,7 +12,7 @@ f = hole.filter_xor("adfasfasghagertasknldgfowpgnhophgoasndgflanhgopwehtgweopgfh
 g = hole.graph("udp-bridge")
 g:start()
 link = g:connect(c1, c2, {
-  filters = { f },
+  filter = f,
   name_a = "c1",
   name_b = "c2",
 })

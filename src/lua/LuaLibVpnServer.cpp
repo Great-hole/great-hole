@@ -11,19 +11,12 @@ static auto VpnServerNew(lua_State* L) -> int {
   auto& tun = *LuaTunSplitIp::Get(L, 1);
   auto& udp = *LuaUdpDynMux::Get(L, 2);
 
-  std::vector<std::shared_ptr<Filter>> filters;
-  if (lua_gettop(L) >= 3) {
-    SafeCheckType(L, 3, LUA_TTABLE);
-    auto tableLen = lua_rawlen(L, 3);
-    for (unsigned int i = 1; i <= tableLen; ++i) {
-      lua_rawgeti(L, 3, i);
-      auto& f = *LuaFilter::Get(L, -1);
-      filters.push_back(f);
-      lua_pop(L, 1);
-    }
+  std::shared_ptr<Filter> filter;
+  if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+    filter = *LuaFilter::Get(L, 3);
   }
 
-  LuaVpnServer::MakeShared(L, tun, udp, std::move(filters));
+  LuaVpnServer::MakeShared(L, tun, udp, std::move(filter));
   luaL_getmetatable(L, LuaVpnServer::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;

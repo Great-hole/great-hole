@@ -52,9 +52,7 @@ TEST(VpnServerTest, ConstructorStoresFiltersAndAppliesThem) {
   auto udpDynMux = std::make_shared<UdpDynMux>(io.get_executor());
   int filterCounter = 0;
   auto mockFilter = std::make_shared<MockFilter>(filterCounter);
-  std::vector<std::shared_ptr<Filter>> filters = {mockFilter};
-
-  auto vpnServer = std::make_shared<VpnServer>(tunSplit, udpDynMux, filters);
+  auto vpnServer = std::make_shared<VpnServer>(tunSplit, udpDynMux, mockFilter);
 
   bool testPassed = false;
 

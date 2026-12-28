@@ -141,13 +141,13 @@ private:
     };
 
     RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode, std::shared_ptr<Endpoint> tun,
-                   std::shared_ptr<gh::UdpDynMux> udpDynMux, std::vector<std::shared_ptr<Filter>> filters,
+                   std::shared_ptr<gh::UdpDynMux> udpDynMux, std::shared_ptr<gh::Filter> filter,
                    std::weak_ptr<gh::SplitRule> vpnSplitRule);
 
     std::unique_ptr<RoutingMode> Mode;
     std::shared_ptr<Endpoint> Tun;
     std::shared_ptr<gh::UdpDynMux> UdpDynMux;
-    std::vector<std::shared_ptr<Filter>> Filters;
+    std::shared_ptr<gh::Filter> Filter;
     std::weak_ptr<gh::SplitRule> VpnSplitRule;
 
     std::shared_ptr<PipelineGraph> Graph;

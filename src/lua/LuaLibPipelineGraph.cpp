@@ -58,26 +58,6 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineNo
 
 namespace {
 
-auto ParseFilterList(lua_State* L, int index) -> std::vector<std::shared_ptr<Filter>> {
-  if (auto* single = LuaFilter::TryGet(L, index)) {
-    return {*single};
-  }
-  if (lua_isnil(L, index)) {
-    return {};
-  }
-  SafeCheckType(L, index, LUA_TTABLE);
-  std::vector<std::shared_ptr<Filter>> filters;
-  auto len = lua_rawlen(L, index);
-  filters.reserve(len);
-  for (lua_Unsigned idx = 1; idx <= len; ++idx) {
-    lua_rawgeti(L, index, static_cast<lua_Integer>(idx));
-    auto& filter = *LuaFilter::Get(L, -1);
-    filters.push_back(filter);
-    lua_pop(L, 1);
-  }
-  return filters;
-}
-
 // --- PipelineGraph ---
 
 auto GraphNew(lua_State* L) -> int {
@@ -263,17 +243,16 @@ const auto kPipelineNodeMetatable = std::to_array<const struct luaL_Reg>({
 
 auto FilterNodeNew(lua_State* L) -> int {
   if (lua_gettop(L) < 3) {
-    throw std::runtime_error("filter_node: expected (name, filters, next_node [, reverse])");
+    throw std::runtime_error("filter_node: expected (name, filter, next_node)");
   }
   std::string name = SafeCheckString(L, 1);
-  auto filters = ParseFilterList(L, 2);
+  auto& filter = *LuaFilter::Get(L, 2);
   std::shared_ptr<PipelineNode> next;
   if (!lua_isnil(L, 3)) {
     next = CheckLuaPipelineNode(L, 3);
   }
-  bool reverse = lua_gettop(L) >= 4 ? (lua_toboolean(L, 4) != 0) : false;
 
-  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), std::move(filters), reverse, std::move(next));
+  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), filter, std::move(next));
   luaL_getmetatable(L, LuaPipelineNode::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;

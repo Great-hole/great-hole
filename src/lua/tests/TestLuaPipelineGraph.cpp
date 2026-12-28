@@ -104,7 +104,7 @@ TEST(LuaPipelineGraphTest, ConnectConnectOneWaySnapshotAndStats) {
     g:start()
 
     local link = g:connect(c1, c2, {
-      filters = { xor_filter },
+      filter = xor_filter,
       name_a = "c1",
       name_b = "c2",
     })
@@ -128,7 +128,7 @@ TEST(LuaPipelineGraphTest, ConnectConnectOneWaySnapshotAndStats) {
 
     -- connect_one_way with raw endpoint as dst
     local src_node = g:connect_one_way(c1, c2, {
-      filters = { xor_filter },
+      filter = xor_filter,
       name = "src",
       dst_name = "dst",
       filter_name = "f_out",
@@ -174,7 +174,7 @@ TEST(LuaPipelineGraphTest, BadArgumentsRaiseLuaErrorsCleanly) {
       function() hole.graph({}) end,
       function() hole.endpoint_node({}) end,
       function() hole.endpoint_node(c, {}) end,
-      function() hole.filter_node("f", { {} }, ep) end,
+      function() hole.filter_node("f", {}, ep) end,
       function() hole.filter_node("f", "bad", ep) end,
       function() hole.filter_node({}, nil, ep) end,
       function() hole.fan_in({}) end,

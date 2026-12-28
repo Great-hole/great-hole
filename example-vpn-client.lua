@@ -25,7 +25,7 @@ xor_filter = hole.filter_xor(filter_key:fromhex())
 g = hole.graph("vpn-client")
 g:start()
 link = g:connect(tun, channel, {
-  filters = { xor_filter },
+  filter = xor_filter,
   name_a = "tun0",
   name_b = "uplink",
 })

@@ -211,9 +211,9 @@ TEST(PipelineGraphTest, TwoEndpointPassThroughAndFilterOrderAndStats) {
     auto node1 = std::make_shared<EndpointNode>(ep1);
     auto node2 = std::make_shared<EndpointNode>(ep2);
 
-    std::vector<std::shared_ptr<Filter>> filters{std::make_shared<FilterXor>(std::vector<char>{0x5A})};
-    auto filterFwd = std::make_shared<FilterNode>("fwd", filters, false, node2->GetOutputSink());
-    auto filterRev = std::make_shared<FilterNode>("rev", filters, true, node1->GetOutputSink());
+    auto filter = std::make_shared<FilterXor>(std::vector<char>{0x5A});
+    auto filterFwd = std::make_shared<FilterNode>("fwd", filter, node2->GetOutputSink());
+    auto filterRev = std::make_shared<FilterNode>("rev", filter, node1->GetOutputSink());
 
     EXPECT_FALSE(co_await graph->AttachEndpoint(node1, filterFwd));
     EXPECT_FALSE(co_await graph->AttachEndpoint(node2, filterRev));

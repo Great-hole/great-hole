@@ -7,26 +7,16 @@ local function ensure_endpoint_node(ep_or_node, name)
   return hole.endpoint_node(ep_or_node, name)
 end
 
-local function has_filters(filters)
-  if filters == nil then
-    return false
-  end
-  if type(filters) == "table" then
-    return #filters > 0
-  end
-  return true
-end
-
-function hole.chain(filters, target, opts)
+function hole.chain(filter, target, opts)
   opts = opts or {}
-  if not has_filters(filters) then
+  if filter == nil then
     if hole.is_endpoint_node(target) then
       return target:sink()
     end
     return target
   end
-  local name = opts.name or (opts.reverse and "filter-rev" or "filter")
-  return hole.filter_node(name, filters, target, opts.reverse or false)
+  local name = opts.name or "filter"
+  return hole.filter_node(name, filter, target)
 end
 
 local graph_methods = hole._graph_methods
@@ -40,9 +30,8 @@ if graph_methods then
     if hole.is_endpoint(dst) then
       dst_target = hole.endpoint_node(dst, opts.dst_name)
     end
-    local target = hole.chain(opts.filters, dst_target, {
+    local target = hole.chain(opts.filter, dst_target, {
       name = opts.filter_name or (src_node:name() .. "->filter"),
-      reverse = opts.reverse or false,
     })
     self:attach(src_node, target)
     return src_node
@@ -53,13 +42,11 @@ if graph_methods then
     local node_a = ensure_endpoint_node(a, opts.name_a)
     local node_b = ensure_endpoint_node(b, opts.name_b)
 
-    local target_ab = hole.chain(opts.filters, node_b, {
+    local target_ab = hole.chain(opts.filter, node_b, {
       name = opts.filter_name_ab or (node_a:name() .. "->" .. node_b:name()),
-      reverse = false,
     })
-    local target_ba = hole.chain(opts.filters, node_a, {
+    local target_ba = hole.chain(opts.filter, node_a, {
       name = opts.filter_name_ba or (node_b:name() .. "->" .. node_a:name()),
-      reverse = true,
     })
 
     self:attach(node_a, target_ab)

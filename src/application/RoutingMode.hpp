@@ -41,8 +41,8 @@ public:
     return std::make_shared<UdpDynMux>(std::move(executor));
   }
 
-  virtual auto CreateFilters(std::vector<char> encryptionKey) -> std::vector<std::shared_ptr<Filter>> {
-    return {std::make_shared<FilterXor>(std::move(encryptionKey))};
+  virtual auto CreateFilter(std::vector<char> encryptionKey) -> std::shared_ptr<Filter> {
+    return std::make_shared<FilterXor>(std::move(encryptionKey));
   }
 
   [[nodiscard]] virtual auto GetLocalEndpoints() const -> std::vector<std::shared_ptr<DnsPacketEndpoint>> {

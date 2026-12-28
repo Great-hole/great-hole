@@ -116,9 +116,9 @@ auto VpnClient::Mark::Validate() const -> bool {
 
 VpnClient::RunningContext::RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode,
                                           std::shared_ptr<Endpoint> tun, std::shared_ptr<gh::UdpDynMux> udpDynMux,
-                                          std::vector<std::shared_ptr<Filter>> filters,
+                                          std::shared_ptr<gh::Filter> filter,
                                           std::weak_ptr<gh::SplitRule> vpnSplitRule)
-    : Mode(std::move(mode)), Tun(std::move(tun)), UdpDynMux(std::move(udpDynMux)), Filters(std::move(filters)),
+    : Mode(std::move(mode)), Tun(std::move(tun)), UdpDynMux(std::move(udpDynMux)), Filter(std::move(filter)),
       VpnSplitRule(std::move(vpnSplitRule)),
       Graph(std::make_shared<PipelineGraph>(std::format("VpnClientGraph[{}]", UdpDynMux->GetName()))),
       OsEndpoint(std::make_shared<EndpointNode>(Tun, std::format("OsEndpoint[{}]", Tun->GetName()))),
@@ -168,10 +168,10 @@ auto VpnClient::Start(std::unique_ptr<RoutingMode> routingMode, std::vector<char
   }
 
   auto udpDynMux = routingMode->CreateUdpDynMux(_Executor);
-  auto filters = routingMode->CreateFilters(std::move(encryptionKey));
+  auto filter = routingMode->CreateFilter(std::move(encryptionKey));
 
   assert(!_RunningContext.has_value());
-  _RunningContext.emplace(*this, std::move(routingMode), std::move(tun), std::move(udpDynMux), std::move(filters),
+  _RunningContext.emplace(*this, std::move(routingMode), std::move(tun), std::move(udpDynMux), std::move(filter),
                           std::move(vpnSplitRule));
 
   auto err = co_await ServiceBase::Start();
@@ -479,11 +479,11 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
             std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", session->address), *_ConnectionTracker,
                                              *_RunningContext->Mode, session, _RunningContext->OsFanIn);
 
-        if (!_RunningContext->Filters.empty()) {
+        if (_RunningContext->Filter) {
           outboundSink = std::make_shared<FilterNode>(std::format("FilterFwd[{}]", session->address),
-                                                      _RunningContext->Filters, false, branchOut);
+                                                      _RunningContext->Filter, branchOut);
           inboundTarget = std::make_shared<FilterNode>(std::format("FilterRev[{}]", session->address),
-                                                       _RunningContext->Filters, true, inboundTarget);
+                                                       _RunningContext->Filter, inboundTarget);
         }
 
         auto err = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundTarget);

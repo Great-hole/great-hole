@@ -12,8 +12,8 @@
 namespace gh {
 
 VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<UdpDynMux> udpDynMux,
-                     std::vector<std::shared_ptr<Filter>> filters)
-    : _TunSplit(std::move(tunSplit)), _UdpDynMux(std::move(udpDynMux)), _Filters(std::move(filters)) {
+                     std::shared_ptr<Filter> filter)
+    : _TunSplit(std::move(tunSplit)), _UdpDynMux(std::move(udpDynMux)), _Filter(std::move(filter)) {
   _UdpDynMux->SetChannelNotification(*this);
 }
 
@@ -85,11 +85,11 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
 
     std::shared_ptr<PipelineNode> tunToUdp = udpNode->GetOutputSink();
     std::shared_ptr<PipelineNode> udpToTun = tunNode->GetOutputSink();
-    if (!_Filters.empty()) {
+    if (_Filter) {
       tunToUdp = std::make_shared<FilterNode>(std::format("VpnServer:filter-out[{}]", endpoint.UdpChannel->GetName()),
-                                              _Filters, false, std::move(tunToUdp));
+                                              _Filter, std::move(tunToUdp));
       udpToTun = std::make_shared<FilterNode>(std::format("VpnServer:filter-in[{}]", endpoint.UdpChannel->GetName()),
-                                              _Filters, true, std::move(udpToTun));
+                                              _Filter, std::move(udpToTun));
     }
 
     auto errTun = co_await _Graph->AttachEndpoint(tunNode, std::move(tunToUdp));

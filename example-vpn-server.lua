@@ -7,8 +7,8 @@ xor_filter = hole.filter_xor("adfasfasghagertasknldgfowpgnhophgoasndgflanhgopweh
 -- Create a dynamic UDP multiplexer on port 25525
 udp_dyn = hole.udp_dyn_mux(25525)
 
--- Create the VpnServer manager, passing the TunSplitIp interface, UdpDynMux, and a list of filters
-vpn = hole.vpn_server(tun_split, udp_dyn, { xor_filter })
+-- Create the VpnServer manager, passing the TunSplitIp interface, UdpDynMux, and optional filter
+vpn = hole.vpn_server(tun_split, udp_dyn, xor_filter)
 
 -- Register a peer with a 16-byte PSK and its permitted IPv6 address(es)
 -- The PSK must be exactly 16 bytes.
