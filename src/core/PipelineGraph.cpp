@@ -1,8 +1,13 @@
 #include "PipelineGraph.hpp"
 
+#include <cstddef>
 #include <format>
+#include <map>
+#include <optional>
+#include <queue>
 #include <set>
 #include <system_error>
+#include <typeindex>
 #include <utility>
 #include <vector>
 
@@ -106,13 +111,25 @@ auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
   co_return res.value();
 }
 
-auto PipelineGraph::AttachEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<PipelineNode> readTarget)
+auto PipelineGraph::AttachEndpoint(std::shared_ptr<EndpointNode> epNode,
+                                   std::shared_ptr<PipelineSink<Packet>> readTarget)
     -> Omni::Fiber::Coroutine<ErrorCode> {
   if (!epNode) {
     co_return std::make_error_code(std::errc::invalid_argument);
   }
+  auto prevTarget = epNode->GetReadTarget();
   epNode->SetReadTarget(std::move(readTarget));
-  co_return co_await AttachWorker(std::move(epNode));
+
+  if (auto errConstraint = ResolveConstraintsFor(*epNode); errConstraint) {
+    epNode->SetReadTarget(std::move(prevTarget));
+    co_return errConstraint;
+  }
+
+  auto errAttach = co_await AttachWorker(std::move(epNode));
+  if (errAttach) {
+    co_return errAttach;
+  }
+  co_return ErrorCode{};
 }
 
 auto PipelineGraph::DetachEndpoint(std::shared_ptr<EndpointNode> epNode) -> Omni::Fiber::Coroutine<ErrorCode> {
@@ -160,6 +177,272 @@ auto PipelineGraph::RunOnControlFiber(std::function<Omni::Fiber::Coroutine<Error
   co_return res.value();
 }
 
+auto PipelineGraph::ResolveConstraints() -> ErrorCode { return ResolveConstraintsFor(std::nullopt); }
+
+auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot)
+    -> ErrorCode {
+  struct EdgeRecord {
+    std::size_t Id = 0;
+    std::shared_ptr<PipelineNodeBase> FromNode;
+    std::optional<std::reference_wrapper<EndpointNode>> RootEndpoint;
+    PipelineEdgeInfo Info;
+  };
+
+  std::vector<EdgeRecord> edges;
+  std::vector<std::shared_ptr<PipelineNodeBase>> nodes;
+  std::map<std::shared_ptr<PipelineNodeBase>, std::size_t> nodeIndex;
+  std::map<std::size_t, std::vector<std::size_t>> incoming;
+  std::map<std::size_t, std::vector<std::size_t>> outgoing;
+  std::vector<std::pair<std::reference_wrapper<EndpointNode>, std::size_t>> rootEdges;
+
+  auto registerNode = [&](const std::shared_ptr<PipelineNodeBase>& node) -> std::size_t {
+    if (auto iter = nodeIndex.find(node); iter != nodeIndex.end()) {
+      return iter->second;
+    }
+    auto idx = nodes.size();
+    nodes.push_back(node);
+    nodeIndex.emplace(node, idx);
+    return idx;
+  };
+
+  std::set<EndpointNode*> seenRoots;
+  auto visitRoot = [&](EndpointNode& epNode) {
+    if (!seenRoots.insert(&epNode).second) {
+      return;
+    }
+    auto readTarget = epNode.GetReadTarget();
+    auto edgeOpt = MakePipelineEdge(readTarget);
+    if (!edgeOpt.has_value()) {
+      return;
+    }
+    auto toIdx = registerNode(edgeOpt->Target);
+    auto edgeId = edges.size();
+    edges.push_back(EdgeRecord{
+        .Id = edgeId,
+        .FromNode = nullptr,
+        .RootEndpoint = std::ref(epNode),
+        .Info = std::move(*edgeOpt),
+    });
+    incoming[toIdx].push_back(edgeId);
+    rootEdges.emplace_back(std::ref(epNode), edgeId);
+  };
+
+  for (const auto& entry : _Workers) {
+    if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
+      visitRoot(*epNode);
+    }
+  }
+  if (pendingRoot.has_value()) {
+    visitRoot(pendingRoot->get());
+  }
+
+  // BFS over reachable PipelineNodeBase nodes.
+  for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
+    const auto node = nodes[idx];
+    for (auto& edgeInfo : node->GetDownstreamEdges()) {
+      if (!edgeInfo.Target) {
+        continue;
+      }
+      auto toIdx = registerNode(edgeInfo.Target);
+      auto edgeId = edges.size();
+      edges.push_back(EdgeRecord{
+          .Id = edgeId,
+          .FromNode = node,
+          .RootEndpoint = std::nullopt,
+          .Info = std::move(edgeInfo),
+      });
+      outgoing[idx].push_back(edgeId);
+      incoming[toIdx].push_back(edgeId);
+    }
+  }
+
+  if (edges.empty()) {
+    return ErrorCode{};
+  }
+
+  // Kahn's topological sort to detect cycles and order constraint passes.
+  std::vector<std::size_t> inDegree(nodes.size(), 0);
+  for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
+    for (auto edgeId : incoming[idx]) {
+      if (edges[edgeId].FromNode) {
+        ++inDegree[idx];
+      }
+    }
+  }
+
+  std::queue<std::size_t> ready;
+  for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
+    if (inDegree[idx] == 0) {
+      ready.push(idx);
+    }
+  }
+
+  std::vector<std::size_t> topoOrder;
+  topoOrder.reserve(nodes.size());
+  while (!ready.empty()) {
+    auto cur = ready.front();
+    ready.pop();
+    topoOrder.push_back(cur);
+    for (auto edgeId : outgoing[cur]) {
+      auto toIdx = nodeIndex.at(edges[edgeId].Info.Target);
+      if (--inDegree[toIdx] == 0) {
+        ready.push(toIdx);
+      }
+    }
+  }
+
+  if (topoOrder.size() != nodes.size()) {
+    BOOST_LOG_TRIVIAL(error) << std::format("{} constraint resolution failed: cycle detected in pipeline graph", _Name);
+    return std::make_error_code(std::errc::invalid_argument);
+  }
+
+  std::vector<std::optional<ConstraintBox>> forwardConstraints(edges.size());
+  std::vector<std::optional<ConstraintBox>> backwardConstraints(edges.size());
+
+  // Seed root EndpointNode outgoing edges with their available headroom.
+  for (const auto& [epRef, edgeId] : rootEdges) {
+    forwardConstraints[edgeId] = ConstraintBox::Make<Packet>(PacketConstraint{
+        .RequiredHeadroom = 0,
+        .AvailableHeadroom = epRef.get().GetAvailableReadHeadroom(),
+    });
+  }
+
+  // Forward pass (producer -> consumer).
+  for (auto curIdx : topoOrder) {
+    const auto& node = nodes[curIdx];
+    std::map<std::type_index, ConstraintBox> mergedInputs;
+    for (auto inEdgeId : incoming[curIdx]) {
+      const auto& boxOpt = forwardConstraints[inEdgeId];
+      if (!boxOpt.has_value()) {
+        continue;
+      }
+      auto type = boxOpt->GetType();
+      if (auto iter = mergedInputs.find(type); iter != mergedInputs.end()) {
+        auto merged = iter->second.MergeForward(*boxOpt);
+        if (!merged.has_value()) {
+          return merged.error();
+        }
+        iter->second = std::move(*merged);
+      } else {
+        mergedInputs.emplace(type, *boxOpt);
+      }
+    }
+
+    for (auto outEdgeId : outgoing[curIdx]) {
+      const auto& outEdge = edges[outEdgeId].Info;
+      std::optional<ConstraintBox> matchingInput;
+      if (auto iter = mergedInputs.find(outEdge.MessageType); iter != mergedInputs.end()) {
+        matchingInput = iter->second;
+      } else if (mergedInputs.size() == 1) {
+        matchingInput = mergedInputs.begin()->second;
+      }
+      auto translated = node->TranslateForwardConstraint(matchingInput, outEdge);
+      if (!translated.has_value()) {
+        return translated.error();
+      }
+      forwardConstraints[outEdgeId] = std::move(*translated);
+    }
+  }
+
+  // Backward pass (consumer -> producer).
+  for (auto iter = topoOrder.rbegin(); iter != topoOrder.rend(); ++iter) {
+    auto curIdx = *iter;
+    const auto& node = nodes[curIdx];
+    for (auto inEdgeId : incoming[curIdx]) {
+      auto inputType = edges[inEdgeId].Info.MessageType;
+      std::optional<ConstraintBox> required = node->GetRequiredInputConstraint(inputType);
+
+      for (auto outEdgeId : outgoing[curIdx]) {
+        const auto& outBoxOpt = backwardConstraints[outEdgeId];
+        if (!outBoxOpt.has_value()) {
+          continue;
+        }
+        auto translated = node->TranslateBackwardConstraint(edges[outEdgeId].Info, *outBoxOpt, inputType);
+        if (!translated.has_value()) {
+          return translated.error();
+        }
+        if (!translated->has_value()) {
+          continue;
+        }
+        if (required.has_value()) {
+          auto merged = required->MergeBackward(**translated);
+          if (!merged.has_value()) {
+            return merged.error();
+          }
+          required = std::move(*merged);
+        } else {
+          required = std::move(**translated);
+        }
+      }
+
+      if (required.has_value()) {
+        if (backwardConstraints[inEdgeId].has_value()) {
+          auto merged = backwardConstraints[inEdgeId]->MergeBackward(*required);
+          if (!merged.has_value()) {
+            return merged.error();
+          }
+          backwardConstraints[inEdgeId] = std::move(*merged);
+        } else {
+          backwardConstraints[inEdgeId] = std::move(*required);
+        }
+      }
+    }
+  }
+
+  // Validate consensus on every edge before committing.
+  std::vector<std::optional<ConstraintBox>> resolvedConstraints(edges.size());
+  for (const auto& edge : edges) {
+    std::optional<ConstraintBox> resolved = forwardConstraints[edge.Id];
+    if (backwardConstraints[edge.Id].has_value()) {
+      if (resolved.has_value()) {
+        auto merged = resolved->MergeBackward(*backwardConstraints[edge.Id]);
+        if (!merged.has_value()) {
+          return merged.error();
+        }
+        resolved = std::move(*merged);
+      } else {
+        resolved = backwardConstraints[edge.Id];
+      }
+    }
+    if (resolved.has_value()) {
+      if (auto err = resolved->IsSatisfiable(); err) {
+        BOOST_LOG_TRIVIAL(error) << std::format("{} constraint unsatisfiable on edge -> {}: {}", _Name,
+                                                edge.Info.Target->GetName(), err.message());
+        return err;
+      }
+    }
+    resolvedConstraints[edge.Id] = std::move(resolved);
+  }
+
+  // Commit resolved constraints to nodes and root EndpointNodes (bump headroom only).
+  for (const auto& edge : edges) {
+    const auto& resolved = resolvedConstraints[edge.Id];
+    if (!resolved.has_value()) {
+      continue;
+    }
+    if (edge.FromNode) {
+      if (auto err = edge.FromNode->OnResolvedOutputConstraint(edge.Info, *resolved); err) {
+        return err;
+      }
+    }
+    if (auto err = edge.Info.Target->OnResolvedInputConstraint(*resolved); err) {
+      return err;
+    }
+  }
+
+  for (const auto& [epRef, edgeId] : rootEdges) {
+    const auto& resolved = resolvedConstraints[edgeId];
+    if (!resolved.has_value()) {
+      continue;
+    }
+    if (const auto* pktConstraint = resolved->TryGet<Packet>(); pktConstraint != nullptr) {
+      epRef.get().BumpReadHeadroom(pktConstraint->RequiredHeadroom);
+    }
+  }
+
+  return ErrorCode{};
+}
+
 auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
   Interface::GraphSnapshot snapshot;
   std::set<std::pair<std::string, std::string>> seenEdges;
@@ -169,17 +452,20 @@ auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
     }
   };
 
-  std::vector<std::shared_ptr<PipelineNode>> queue;
-  std::set<std::weak_ptr<PipelineNode>, std::owner_less<std::weak_ptr<PipelineNode>>> visited;
+  std::vector<std::shared_ptr<PipelineNodeBase>> queue;
+  std::set<std::weak_ptr<PipelineNodeBase>, std::owner_less<std::weak_ptr<PipelineNodeBase>>> visited;
 
   snapshot.Workers.reserve(_Workers.size());
   for (const auto& entry : _Workers) {
     snapshot.Workers.push_back(entry.Worker->GetWorkerName());
     if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
       if (auto readTarget = epNode->GetReadTarget(); readTarget) {
-        addEdge(epNode->GetName(), readTarget->GetName());
-        if (visited.insert(readTarget).second) {
-          queue.push_back(std::move(readTarget));
+        auto targetBase = std::dynamic_pointer_cast<PipelineNodeBase>(readTarget);
+        if (targetBase) {
+          addEdge(epNode->GetName(), targetBase->GetName());
+          if (visited.insert(targetBase).second) {
+            queue.push_back(std::move(targetBase));
+          }
         }
       }
     }
@@ -188,13 +474,13 @@ auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
   for (std::size_t idx = 0; idx < queue.size(); ++idx) {
     const auto& node = queue[idx];
     auto fromName = node->GetName();
-    for (auto& next : node->GetDownstreamNodes()) {
-      if (!next) {
+    for (auto& nextEdge : node->GetDownstreamEdges()) {
+      if (!nextEdge.Target) {
         continue;
       }
-      addEdge(fromName, next->GetName());
-      if (visited.insert(next).second) {
-        queue.push_back(std::move(next));
+      addEdge(fromName, nextEdge.Target->GetName());
+      if (visited.insert(nextEdge.Target).second) {
+        queue.push_back(std::move(nextEdge.Target));
       }
     }
   }

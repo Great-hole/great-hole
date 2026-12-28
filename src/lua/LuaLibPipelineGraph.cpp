@@ -40,7 +40,7 @@ void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot) {
   lua_setfield(L, -2, "edges");
 }
 
-auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineNode> {
+auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<Packet>> {
   if (auto* node = LuaPipelineNode::TryGet(L, index)) {
     return *node;
   }
@@ -53,7 +53,7 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineNo
   if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
     return (*epNode)->GetOutputSink();
   }
-  throw std::runtime_error("expected pipeline node or endpoint node");
+  throw std::runtime_error("expected Packet pipeline node or endpoint node");
 }
 
 namespace {
@@ -98,7 +98,7 @@ void GraphStop(lua_State* L) {
 void GraphAttach(lua_State* L) {
   auto& graph = *LuaPipelineGraph::Get(L, 1);
   auto& epNode = *LuaEndpointNode::Get(L, 2);
-  std::shared_ptr<PipelineNode> target;
+  std::shared_ptr<PipelineSink<Packet>> target;
   if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
     target = CheckLuaPipelineNode(L, 3);
   }
@@ -230,7 +230,8 @@ const auto kEndpointNodeMetatable = std::to_array<const struct luaL_Reg>({
 
 auto PipelineNodeName(lua_State* L) -> int {
   auto& node = *LuaPipelineNode::Get(L, 1);
-  auto name = node->GetName();
+  auto base = std::dynamic_pointer_cast<PipelineNodeBase>(node);
+  auto name = base ? base->GetName() : std::string("unknown");
   lua_pushlstring(L, name.data(), name.size());
   return 1;
 }
@@ -247,7 +248,7 @@ auto FilterNodeNew(lua_State* L) -> int {
   }
   std::string name = SafeCheckString(L, 1);
   auto& filter = *LuaFilter::Get(L, 2);
-  std::shared_ptr<PipelineNode> next;
+  std::shared_ptr<PipelineSink<Packet>> next;
   if (!lua_isnil(L, 3)) {
     next = CheckLuaPipelineNode(L, 3);
   }
@@ -262,7 +263,7 @@ auto FilterNodeNew(lua_State* L) -> int {
 
 auto FanInNodeNew(lua_State* L) -> int {
   std::string name = SafeCheckString(L, 1);
-  std::shared_ptr<PipelineNode> output;
+  std::shared_ptr<PipelineSink<Packet>> output;
   if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
     output = CheckLuaPipelineNode(L, 2);
   }
@@ -275,7 +276,7 @@ auto FanInNodeNew(lua_State* L) -> int {
 
 auto FanInNodeSetOutput(lua_State* L) -> int {
   auto& fanIn = *LuaFanInNode::Get(L, 1);
-  std::shared_ptr<PipelineNode> output;
+  std::shared_ptr<PipelineSink<Packet>> output;
   if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
     output = CheckLuaPipelineNode(L, 2);
   }

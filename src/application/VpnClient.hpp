@@ -137,7 +137,7 @@ private:
     struct LocalBranchEntry {
       std::shared_ptr<DnsPacketEndpoint> Endpoint;
       std::shared_ptr<EndpointNode> BranchNode;
-      std::shared_ptr<PipelineNode> InboundNode;
+      std::shared_ptr<PipelineSink<Packet>> InboundNode;
     };
 
     RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode, std::shared_ptr<Endpoint> tun,
@@ -152,7 +152,7 @@ private:
 
     std::shared_ptr<PipelineGraph> Graph;
     std::shared_ptr<EndpointNode> OsEndpoint;
-    std::shared_ptr<FanInNode> OsFanIn;
+    std::shared_ptr<FanInNode<Packet>> OsFanIn;
     std::shared_ptr<VpnOutboundNode> OutboundRouter;
     std::map<std::weak_ptr<DnsPacketEndpoint>, LocalBranchEntry, std::owner_less<std::weak_ptr<DnsPacketEndpoint>>>
         LocalBranches;
@@ -201,14 +201,14 @@ public:
   struct ActionStarted {
     std::shared_ptr<UdpDynMux::Channel> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
-    std::shared_ptr<PipelineNode> OutboundSink;
-    std::shared_ptr<PipelineNode> InboundTarget;
+    std::shared_ptr<PipelineSink<Packet>> OutboundSink;
+    std::shared_ptr<PipelineSink<Packet>> InboundTarget;
   };
   struct ActionStop {
     std::shared_ptr<UdpDynMux::Channel> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
-    std::shared_ptr<PipelineNode> OutboundSink;
-    std::shared_ptr<PipelineNode> InboundTarget;
+    std::shared_ptr<PipelineSink<Packet>> OutboundSink;
+    std::shared_ptr<PipelineSink<Packet>> InboundTarget;
   };
   struct ActionStopped {
     std::shared_ptr<UdpDynMux::Channel> Channel;
@@ -235,8 +235,8 @@ public:
           OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)) {}
     std::shared_ptr<UdpDynMux::Channel> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
-    std::shared_ptr<PipelineNode> OutboundSink;
-    std::shared_ptr<PipelineNode> InboundTarget;
+    std::shared_ptr<PipelineSink<Packet>> OutboundSink;
+    std::shared_ptr<PipelineSink<Packet>> InboundTarget;
   };
   struct StateStoppingData {
     explicit StateStoppingData(ActionStop action)
@@ -245,8 +245,8 @@ public:
 
     std::shared_ptr<UdpDynMux::Channel> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
-    std::shared_ptr<PipelineNode> OutboundSink;
-    std::shared_ptr<PipelineNode> InboundTarget;
+    std::shared_ptr<PipelineSink<Packet>> OutboundSink;
+    std::shared_ptr<PipelineSink<Packet>> InboundTarget;
   };
 
   StateMachine<State::kNone,

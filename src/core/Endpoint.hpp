@@ -20,12 +20,14 @@ protected:
 class EndpointInput {
 public:
   virtual ~EndpointInput() = 0;
+  virtual void SetReadHeadroom(std::size_t /*headroom*/) {}
   virtual auto Read(Packet&, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> = 0;
 };
 
 class EndpointOutput {
 public:
   virtual ~EndpointOutput() = 0;
+  [[nodiscard]] virtual auto GetRequiredHeadroom() const -> std::size_t { return 0; }
   virtual auto Write(Packet&, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> = 0;
 };
 

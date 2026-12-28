@@ -66,6 +66,7 @@ public:
   Channel(Channel&&) = delete;
   auto operator=(Channel&&) -> Channel& = delete;
 
+  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint8_t); }
   auto Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> override;
 

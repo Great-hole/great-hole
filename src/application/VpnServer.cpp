@@ -83,8 +83,8 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
     auto udpNode = std::make_shared<EndpointNode>(endpoint.UdpChannel,
                                                   std::format("VpnServer:udp[{}]", endpoint.UdpChannel->GetName()));
 
-    std::shared_ptr<PipelineNode> tunToUdp = udpNode->GetOutputSink();
-    std::shared_ptr<PipelineNode> udpToTun = tunNode->GetOutputSink();
+    std::shared_ptr<PipelineSink<Packet>> tunToUdp = udpNode->GetOutputSink();
+    std::shared_ptr<PipelineSink<Packet>> udpToTun = tunNode->GetOutputSink();
     if (_Filter) {
       tunToUdp = std::make_shared<FilterNode>(std::format("VpnServer:filter-out[{}]", endpoint.UdpChannel->GetName()),
                                               _Filter, std::move(tunToUdp));

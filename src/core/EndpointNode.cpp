@@ -10,18 +10,35 @@
 
 namespace gh {
 
-EndpointNode::EndpointNode(std::shared_ptr<Endpoint> endpoint, std::string name)
+EndpointNode::EndpointNode(std::shared_ptr<Endpoint> endpoint, std::string name, std::size_t availableReadHeadroom)
     : _Endpoint(std::move(endpoint)),
       _Name(name.empty() ? std::format("EndpointNode[{}]", _Endpoint ? _Endpoint->GetName() : "null")
-                         : std::move(name)) {}
+                         : std::move(name)),
+      _AvailableReadHeadroom(availableReadHeadroom) {}
 
-auto EndpointNode::GetOutputSink() -> std::shared_ptr<PipelineNode> {
+auto EndpointNode::GetOutputSink() -> std::shared_ptr<PipelineSink<Packet>> {
   auto sink = _OutputSink.lock();
   if (!sink) {
     sink = std::make_shared<OutputSink>(shared_from_this());
     _OutputSink = sink;
   }
   return sink;
+}
+
+auto EndpointNode::OutputSink::GetRequiredInputConstraint(std::type_index inputType) const
+    -> std::optional<ConstraintBox> {
+  if (inputType != std::type_index(typeid(Packet))) {
+    return std::nullopt;
+  }
+  auto endpoint = _Owner->_Endpoint;
+  if (!endpoint) {
+    return std::nullopt;
+  }
+  auto required = endpoint->GetRequiredHeadroom();
+  if (required == 0) {
+    return std::nullopt;
+  }
+  return ConstraintBox::Make<Packet>(PacketConstraint{.RequiredHeadroom = required});
 }
 
 auto EndpointNode::OutputSink::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
@@ -61,7 +78,7 @@ auto EndpointNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
   bool hitEof = false;
 
   while (!stop.IsTriggered()) {
-    Packet p;
+    Packet p(Packet::kCapacity, _ReadHeadroom.load(std::memory_order_relaxed));
     auto errRead = co_await endpoint->Read(p, stop);
     if (errRead) {
       if (errRead == Error(AppErrorCategory::kOperationAborted)) {

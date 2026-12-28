@@ -21,7 +21,6 @@ foreach(suffix "" "-asan")
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
     PipelineGraph.cpp
-    PipelineRoutingNodes.cpp
     UtilConsole.cpp
   )
 

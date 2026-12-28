@@ -54,7 +54,7 @@ Single-caller adapter around an `Endpoint` (no internal mutex or queue).
 - `hole.is_endpoint_node(value)` -> `boolean`
 
 #### `hole.filter_node(name, filter, next_node)` -> `PipelineNode`
-Applies a single `Filter` inline before forwarding to `next_node` (`PipelineNode` or `EndpointNode`).
+Applies a single `Filter` inline before forwarding to `next_node` (`PipelineSink<Packet>` or `EndpointNode`).
 - `node:name()` -> `string`
 
 #### `hole.fan_in(name [, output_node])` -> `FanInNode`

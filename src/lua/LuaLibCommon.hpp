@@ -108,10 +108,12 @@ public:
 };
 
 class PipelineGraph;
-class PipelineNode;
+class PipelineNodeBase;
+template <typename Msg> class PipelineSink;
 class EndpointNode;
-class FanInNode;
-class FanOutNode;
+template <typename Msg> class FanInNode;
+template <typename Msg> class FanOutNode;
+class Packet;
 class Endpoint;
 class Tun;
 class Filter;
@@ -122,9 +124,9 @@ class VpnServer;
 
 using LuaPipelineGraph = LuaSafeUserData<"Hole.graph", std::shared_ptr<PipelineGraph>>;
 using LuaEndpointNode = LuaSafeUserData<"Hole.endpoint-node", std::shared_ptr<EndpointNode>>;
-using LuaPipelineNode = LuaSafeUserData<"Hole.pipeline-node", std::shared_ptr<PipelineNode>>;
-using LuaFanInNode = LuaSafeUserData<"Hole.fan-in", std::shared_ptr<FanInNode>>;
-using LuaFanOutNode = LuaSafeUserData<"Hole.fan-out", std::shared_ptr<FanOutNode>>;
+using LuaPipelineNode = LuaSafeUserData<"Hole.pipeline-node", std::shared_ptr<PipelineSink<Packet>>>;
+using LuaFanInNode = LuaSafeUserData<"Hole.fan-in", std::shared_ptr<FanInNode<Packet>>>;
+using LuaFanOutNode = LuaSafeUserData<"Hole.fan-out", std::shared_ptr<FanOutNode<Packet>>>;
 using LuaEndpoint = LuaSafeUserData<"Hole.endpoint", std::shared_ptr<Endpoint>>;
 using LuaTun = LuaSafeUserData<"Hole.tun", std::shared_ptr<Tun>>;
 using LuaFilter = LuaSafeUserData<"Hole.filter", std::shared_ptr<Filter>>;
@@ -191,7 +193,7 @@ inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {
 }
 
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint>;
-auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineNode>;
+auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<Packet>>;
 void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot);
 
 void RegisterFilter(lua_State* L, LuaInterface& interface);

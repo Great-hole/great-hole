@@ -15,18 +15,20 @@ VpnOutboundNode::VpnOutboundNode(std::string name, ConnectionTracker& tracker, R
                                  const std::set<std::shared_ptr<VpnClientSession>, std::owner_less<>>& sessions)
     : _Name(std::move(name)), _ConnectionTracker(tracker), _RoutingMode(routingMode), _Sessions(sessions) {}
 
-auto VpnOutboundNode::GetDownstreamNodes() const -> std::vector<std::shared_ptr<PipelineNode>> {
-  std::vector<std::shared_ptr<PipelineNode>> result;
+auto VpnOutboundNode::GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> {
+  std::vector<PipelineEdgeInfo> result;
   result.reserve(_LocalBranches.size() + _Sessions.size());
   for (const auto& [weakEp, sink] : _LocalBranches) {
-    if (sink) {
-      result.push_back(sink);
+    if (auto edge = MakePipelineEdge(sink); edge.has_value()) {
+      result.push_back(std::move(*edge));
     }
   }
   for (const auto& session : _Sessions) {
     if (session && session->State.IsState<VpnClientSession::State::kRunning>()) {
       if (auto sink = session->State.GetData<VpnClientSession::State::kRunning>().OutboundSink; sink) {
-        result.push_back(std::move(sink));
+        if (auto edge = MakePipelineEdge(sink); edge.has_value()) {
+          result.push_back(std::move(*edge));
+        }
       }
     }
   }
@@ -34,7 +36,7 @@ auto VpnOutboundNode::GetDownstreamNodes() const -> std::vector<std::shared_ptr<
 }
 
 void VpnOutboundNode::RegisterLocalBranch(const std::weak_ptr<DnsPacketEndpoint>& endpoint,
-                                          std::shared_ptr<PipelineNode> sink) {
+                                          std::shared_ptr<PipelineSink<Packet>> sink) {
   _LocalBranches.insert_or_assign(endpoint, std::move(sink));
 }
 
@@ -75,7 +77,7 @@ auto VpnOutboundNode::RouteByMark(Packet& packet, Cancel& cancel, const std::sha
   if (mark == nullptr) {
     co_return ErrorCode{};
   }
-  std::shared_ptr<PipelineNode> target;
+  std::shared_ptr<PipelineSink<Packet>> target;
 
   // Snapshot the target sink synchronously without holding State.Action across co_await.
   std::visit(Overload{
@@ -117,14 +119,15 @@ auto VpnOutboundNode::RouteByMark(Packet& packet, Cancel& cancel, const std::sha
     if (err == Error(AppErrorCategory::kOperationAborted) && cancel.IsTriggered()) {
       co_return err;
     }
-    BOOST_LOG_TRIVIAL(debug) << _Name << ": Target branch " << target->GetName()
+    auto targetBase = std::dynamic_pointer_cast<PipelineNodeBase>(target);
+    BOOST_LOG_TRIVIAL(debug) << _Name << ": Target branch " << (targetBase ? targetBase->GetName() : "unknown")
                              << " push failed (isolated): " << err.message();
   }
   co_return ErrorCode{};
 }
 
 VpnInboundNode::VpnInboundNode(std::string name, ConnectionTracker& tracker, RoutingMode& routingMode,
-                               std::weak_ptr<VpnClientSession> session, std::shared_ptr<PipelineNode> next)
+                               std::weak_ptr<VpnClientSession> session, std::shared_ptr<PipelineSink<Packet>> next)
     : _Name(std::move(name)), _ConnectionTracker(tracker), _RoutingMode(routingMode), _Session(std::move(session)),
       _Next(std::move(next)) {}
 

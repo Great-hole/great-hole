@@ -69,7 +69,7 @@ private:
 auto CreateTestIPv4Packet(const boost::asio::ip::address_v4& src, const boost::asio::ip::address_v4& dst,
                           uint8_t protocol, const std::vector<uint8_t>& payload) -> Packet {
   std::size_t totalLen = 20 + payload.size();
-  Packet p(totalLen);
+  Packet p(totalLen, sizeof(uint16_t));
   auto data = p.Data();
   std::fill(data.begin(), data.end(), 0);
   data[0] = 0x45; // Version 4, IHL 5
@@ -90,7 +90,7 @@ auto CreateTestIPv4Packet(const boost::asio::ip::address_v4& src, const boost::a
 auto CreateTestIPv6Packet(const boost::asio::ip::address_v6& src, const boost::asio::ip::address_v6& dst,
                           uint8_t nextHeader, const std::vector<uint8_t>& payload) -> Packet {
   std::size_t totalLen = 40 + payload.size();
-  Packet p(totalLen);
+  Packet p(totalLen, sizeof(uint16_t));
   auto data = p.Data();
   std::fill(data.begin(), data.end(), 0);
   data[0] = 0x60; // Version 6
@@ -157,7 +157,17 @@ public:
         co_return Error(AppErrorCategory::kOperationAborted);
       }
     }
-    p = _ReadQueue.PopFront();
+    auto src = _ReadQueue.PopFront();
+    if (p._Offset > src._Offset) {
+      auto requiredOffset = p._Offset;
+      p = Packet(src._Length, requiredOffset);
+      std::ranges::copy(src.Data(), p.Data().begin());
+      if (src.HasMark()) {
+        p.SetMark(src._Mark);
+      }
+    } else {
+      p = std::move(src);
+    }
     co_return ErrorCode{};
   }
 

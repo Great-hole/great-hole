@@ -137,7 +137,7 @@ auto EndpointTunSplitIp::RemoveChannel(std::shared_ptr<EndpointTunSplitIp::Chann
 
 auto EndpointTunSplitIp::ReadLoop() -> Omni::Fiber::Coroutine<void> {
   while (!_Service.value()._Stop.IsTriggered()) {
-    Packet p;
+    Packet p(Packet::kCapacity, _ReadHeadroom.load(std::memory_order_relaxed));
 
     auto [err, bytesTransferred] = co_await _TunFileDescriptor.async_read_some(boost::asio::mutable_buffer(p),
                                                                                _Service.value()._Stop.AsioSlot()());
@@ -254,7 +254,17 @@ auto EndpointTunSplitIp::Channel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Cor
                                      if (data.has_value()) {
                                        auto& inner = data.value();
                                        if (inner.has_value()) {
-                                         p = std::move(inner.value());
+                                         auto& src = inner.value();
+                                         if (p._Offset > src._Offset) {
+                                           auto requiredOffset = p._Offset;
+                                           p = Packet(src._Length, requiredOffset);
+                                           std::ranges::copy(src.Data(), p.Data().begin());
+                                           if (src.HasMark()) {
+                                             p.SetMark(src._Mark);
+                                           }
+                                         } else {
+                                           p = std::move(src);
+                                         }
                                          return ErrorCode{};
                                        } else {
                                          return inner.error();

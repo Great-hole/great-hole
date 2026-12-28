@@ -254,7 +254,7 @@ TEST(UdpMuxTest, DirectServerToServerMux) {
     }
 
     // Ping test: Server A sends to Server B
-    Packet sendPacket;
+    Packet sendPacket(Packet::kCapacity, sizeof(uint8_t));
     std::string testMsg = "Direct Server-to-Server Mux!";
     std::copy(testMsg.begin(), testMsg.end(), sendPacket._Data.begin() + sendPacket._Offset);
     sendPacket._Length = testMsg.size();
@@ -289,7 +289,7 @@ TEST(UdpMuxTest, DirectServerToServerMux) {
     EXPECT_TRUE(writeACompleted);
 
     // Pong test: Server B now has learned the peer endpoint, it sends a reply to Server A
-    Packet replyPacket;
+    Packet replyPacket(Packet::kCapacity, sizeof(uint8_t));
     std::string replyMsg = "Direct Server-to-Server Mux Reply!";
     std::copy(replyMsg.begin(), replyMsg.end(), replyPacket._Data.begin() + replyPacket._Offset);
     replyPacket._Length = replyMsg.size();

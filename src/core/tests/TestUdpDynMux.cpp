@@ -69,7 +69,7 @@ TEST(UdpDynMuxTest, SuccessfulChannelCreationAndDataTransfer) {
     co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
     co_await Omni::Fiber::OmniYield();
 
-    Packet p1;
+    Packet p1(Packet::kCapacity, sizeof(uint16_t));
     std::string msg1 = "Hello Symmetric Mux!";
     p1._Offset = 2;
     std::copy(msg1.begin(), msg1.end(), p1._Data.begin() + p1._Offset);
@@ -101,7 +101,7 @@ TEST(UdpDynMuxTest, SuccessfulChannelCreationAndDataTransfer) {
     EXPECT_TRUE(writeCompleted);
     EXPECT_TRUE(readCompleted);
 
-    Packet p2;
+    Packet p2(Packet::kCapacity, sizeof(uint16_t));
     std::string msg2 = "Reply Symmetric!";
     p2._Offset = 2;
     std::copy(msg2.begin(), msg2.end(), p2._Data.begin() + p2._Offset);
@@ -184,7 +184,7 @@ TEST(UdpDynMuxTest, SimultaneousConnectionStart) {
     co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
     co_await Omni::Fiber::OmniYield();
 
-    Packet p1;
+    Packet p1(Packet::kCapacity, sizeof(uint16_t));
     std::string msg1 = "Simultaneous!";
     p1._Offset = 2;
     std::copy(msg1.begin(), msg1.end(), p1._Data.begin() + p1._Offset);
@@ -261,7 +261,7 @@ TEST(UdpDynMuxTest, AddressMigration) {
     co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
     co_await Omni::Fiber::OmniYield();
 
-    Packet p1;
+    Packet p1(Packet::kCapacity, sizeof(uint16_t));
     std::string msg1 = "Init Migration!";
     p1._Offset = 2;
     std::copy(msg1.begin(), msg1.end(), p1._Data.begin() + p1._Offset);
@@ -292,7 +292,7 @@ TEST(UdpDynMuxTest, AddressMigration) {
     co_await waitTimer2.async_wait(Omni::Fiber::AsioUseFiber);
     co_await Omni::Fiber::OmniYield();
 
-    Packet p2;
+    Packet p2(Packet::kCapacity, sizeof(uint16_t));
     std::string msg2 = "Migrated Packet!";
     p2._Offset = 2;
     std::copy(msg2.begin(), msg2.end(), p2._Data.begin() + p2._Offset);
@@ -408,7 +408,7 @@ TEST(UdpDynMuxTest, WriteCancellation) {
     Cancel cancelObj;
     cancelObj.Trigger();
 
-    Packet sendPacket;
+    Packet sendPacket(Packet::kCapacity, sizeof(uint16_t));
     std::string testMsg = "Cancel dynamic write";
     sendPacket._Offset = 2;
     std::copy(testMsg.begin(), testMsg.end(), sendPacket._Data.begin() + sendPacket._Offset);
@@ -465,7 +465,7 @@ TEST(UdpDynMuxTest, InvalidChannelAndRenegotiation) {
     co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
     co_await Omni::Fiber::OmniYield();
 
-    Packet p1;
+    Packet p1(Packet::kCapacity, sizeof(uint16_t));
     std::string msg1 = "Hello Symmetric Mux!";
     p1._Offset = 2;
     std::copy(msg1.begin(), msg1.end(), p1._Data.begin() + p1._Offset);
@@ -493,7 +493,7 @@ TEST(UdpDynMuxTest, InvalidChannelAndRenegotiation) {
     auto ch1New = co_await dev1New->CreateChannel(psk, target1New);
     EXPECT_NE(ch1New, nullptr);
 
-    Packet p_dummy;
+    Packet p_dummy(Packet::kCapacity, sizeof(uint16_t));
     p_dummy._Offset = 2;
     p_dummy._Length = 0;
     co_await ch2->Write(p_dummy, cancelObj);
@@ -510,7 +510,7 @@ TEST(UdpDynMuxTest, InvalidChannelAndRenegotiation) {
     }
     co_await Omni::Fiber::OmniYield();
 
-    Packet p2;
+    Packet p2(Packet::kCapacity, sizeof(uint16_t));
     std::string msg2 = "Renegotiated Data!";
     p2._Offset = 2;
     std::copy(msg2.begin(), msg2.end(), p2._Data.begin() + p2._Offset);
@@ -803,7 +803,7 @@ TEST(UdpDynMuxTest, InvalidAddressAndRenegotiation) {
     co_await Omni::Fiber::OmniYield();
 
     // Verify bidirectional communication works first
-    Packet p1;
+    Packet p1(Packet::kCapacity, sizeof(uint16_t));
     std::string msg1 = "Hello Mux!";
     p1._Offset = 2;
     std::copy(msg1.begin(), msg1.end(), p1._Data.begin() + p1._Offset);
@@ -856,7 +856,7 @@ TEST(UdpDynMuxTest, InvalidAddressAndRenegotiation) {
     invalidAddrPkt[4] = ch2->GetRemoteRxId() & 0xff;
 
     // Send INVALID_ADDRESS to Dev 2 pretending to be Dev 1
-    Packet dev1ErrPkt;
+    Packet dev1ErrPkt(Packet::kCapacity, sizeof(uint16_t));
     dev1ErrPkt._Offset = 0;
     std::copy(invalidAddrPkt.begin(), invalidAddrPkt.end(), dev1ErrPkt._Data.begin());
     dev1ErrPkt._Length = invalidAddrPkt.size();
@@ -872,7 +872,7 @@ TEST(UdpDynMuxTest, InvalidAddressAndRenegotiation) {
     co_await waitTimer2.async_wait(Omni::Fiber::AsioUseFiber);
 
     // Verify Dev 2 is in negotiating state and sends INITIATE to Dev 1
-    Packet p2;
+    Packet p2(Packet::kCapacity, sizeof(uint16_t));
     std::string msg2 = "Renegotiated Mux!";
     p2._Offset = 2;
     std::copy(msg2.begin(), msg2.end(), p2._Data.begin() + p2._Offset);

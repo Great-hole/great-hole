@@ -160,6 +160,7 @@ public:
   auto GetRoundTripTime() const -> std::chrono::milliseconds { return _RoundTripTime; }
   auto GetChannelState() const -> State { return _State; }
 
+  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint16_t); }
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 

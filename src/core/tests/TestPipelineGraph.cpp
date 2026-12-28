@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <span>
 #include <memory>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@
 #include "Manager.hpp"
 #include "Packet.hpp"
 #include "Pipe.hpp"
+#include "PipelineConstraint.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "PipelineRoutingNodes.hpp"
@@ -31,15 +33,86 @@ using namespace gh;
 
 namespace {
 
-auto MakePacket(uint8_t tag, std::size_t size = 8) -> Packet {
-  Packet p(size);
+struct ControlMsg {
+  int Code = 0;
+};
+
+struct ControlConstraint {};
+
+struct PacketBatchConstraint {
+  PacketConstraint PerPacket;
+  std::size_t MaxBatchSize = 0;
+};
+
+} // namespace
+
+namespace gh {
+
+template <> struct MessageTraits<ControlMsg> {
+  using Constraint = ControlConstraint;
+  static constexpr const char* kTypeName = "ControlMsg";
+
+  static auto MergeForward(const Constraint& /*lhs*/, const Constraint& /*rhs*/) -> Constraint { return {}; }
+  static auto MergeBackward(const Constraint& /*lhs*/, const Constraint& /*rhs*/) -> Constraint { return {}; }
+  static auto IsSatisfiable(const Constraint& /*constraint*/) -> ErrorCode { return ErrorCode{}; }
+  static auto CheckMessage(const Constraint& /*constraint*/, const ControlMsg& /*msg*/) -> ErrorCode {
+    return ErrorCode{};
+  }
+};
+
+template <> struct MessageTraits<std::span<Packet>> {
+  using Constraint = PacketBatchConstraint;
+  static constexpr const char* kTypeName = "Span<Packet>";
+
+  static auto MergeForward(const Constraint& lhs, const Constraint& rhs) -> Constraint {
+    return {
+        .PerPacket = MessageTraits<Packet>::MergeForward(lhs.PerPacket, rhs.PerPacket),
+        .MaxBatchSize = (lhs.MaxBatchSize == 0) ? rhs.MaxBatchSize
+                        : (rhs.MaxBatchSize == 0) ? lhs.MaxBatchSize
+                                                  : std::min(lhs.MaxBatchSize, rhs.MaxBatchSize),
+    };
+  }
+
+  static auto MergeBackward(const Constraint& lhs, const Constraint& rhs) -> Constraint {
+    return {
+        .PerPacket = MessageTraits<Packet>::MergeBackward(lhs.PerPacket, rhs.PerPacket),
+        .MaxBatchSize = (lhs.MaxBatchSize == 0) ? rhs.MaxBatchSize
+                        : (rhs.MaxBatchSize == 0) ? lhs.MaxBatchSize
+                                                  : std::min(lhs.MaxBatchSize, rhs.MaxBatchSize),
+    };
+  }
+
+  static auto IsSatisfiable(const Constraint& constraint) -> ErrorCode {
+    return MessageTraits<Packet>::IsSatisfiable(constraint.PerPacket);
+  }
+
+  static auto CheckMessage(const Constraint& constraint, const std::span<Packet>& batch) -> ErrorCode {
+    if (constraint.MaxBatchSize != 0 && batch.size() > constraint.MaxBatchSize) {
+      return std::make_error_code(std::errc::invalid_argument);
+    }
+    for (const auto& pkt : batch) {
+      if (auto err = MessageTraits<Packet>::CheckMessage(constraint.PerPacket, pkt); err) {
+        return err;
+      }
+    }
+    return ErrorCode{};
+  }
+};
+
+} // namespace gh
+
+namespace {
+
+auto MakePacket(uint8_t tag, std::size_t size = 8, std::size_t offset = 0) -> Packet {
+  Packet p(size, offset);
   std::ranges::fill(p.Data(), tag);
   return p;
 }
 
 class MockQueueEndpoint : public Endpoint {
 public:
-  explicit MockQueueEndpoint(std::string name) : _Name(std::move(name)) {}
+  explicit MockQueueEndpoint(std::string name, std::size_t requiredHeadroom = 0)
+      : _Name(std::move(name)), _RequiredHeadroom(requiredHeadroom) {}
   ~MockQueueEndpoint() override {
     if (!_InPipe.IsClosed()) {
       _InPipe.GetConsumer().DiscardAndClose();
@@ -47,6 +120,7 @@ public:
   }
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return _RequiredHeadroom; }
 
   auto PushIncoming(Packet pkt) -> Omni::Fiber::Coroutine<void> {
     (void)co_await _InPipe.GetProducer().Put(std::move(pkt));
@@ -107,13 +181,14 @@ protected:
 
 private:
   std::string _Name;
+  std::size_t _RequiredHeadroom = 0;
   Omni::Fiber::Pipe<Packet> _InPipe;
   std::vector<std::vector<uint8_t>> _Written;
   std::size_t _ExpectedCount = 0;
   std::shared_ptr<Omni::Fiber::Event<void>> _DoneEvent;
 };
 
-class SerializedCheckSink final : public PipelineNode {
+class SerializedCheckSink final : public PipelineNodeBase, public PipelineSink<Packet> {
 public:
   explicit SerializedCheckSink(std::string name) : _Name(std::move(name)) {}
 
@@ -157,12 +232,20 @@ private:
   std::vector<uint8_t> _Tags;
 };
 
-class RecordingSink final : public PipelineNode {
+class RecordingSink final : public PipelineNodeBase, public PipelineSink<Packet> {
 public:
-  explicit RecordingSink(std::string name, ErrorCode returnError = {})
-      : _Name(std::move(name)), _ReturnError(returnError) {}
+  explicit RecordingSink(std::string name, ErrorCode returnError = {}, std::size_t requiredHeadroom = 0)
+      : _Name(std::move(name)), _ReturnError(returnError), _RequiredHeadroom(requiredHeadroom) {}
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+
+  [[nodiscard]] auto GetRequiredInputConstraint(std::type_index inputType) const
+      -> std::optional<ConstraintBox> override {
+    if (inputType != std::type_index(typeid(Packet)) || _RequiredHeadroom == 0) {
+      return std::nullopt;
+    }
+    return ConstraintBox::Make<Packet>(PacketConstraint{.RequiredHeadroom = _RequiredHeadroom});
+  }
 
   auto Push(Packet& packet, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
     _Received.emplace_back(packet.Data().begin(), packet.Data().end());
@@ -186,9 +269,198 @@ public:
 private:
   std::string _Name;
   ErrorCode _ReturnError;
+  std::size_t _RequiredHeadroom = 0;
   std::vector<std::vector<uint8_t>> _Received;
   std::size_t _ExpectedCount = 0;
   std::shared_ptr<Omni::Fiber::Event<void>> _DoneEvent;
+};
+
+// Accepts both Packet and ControlMsg on separate statically typed PipelineSink bases.
+class MultiTypeSink final : public PipelineNodeBase, public PipelineSink<Packet>, public PipelineSink<ControlMsg> {
+public:
+  explicit MultiTypeSink(std::string name) : _Name(std::move(name)) {}
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+
+  auto Push(Packet& packet, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    PacketCount += 1;
+    LastPacketByte = packet.Data().empty() ? 0 : packet.Data()[0];
+    co_return ErrorCode{};
+  }
+
+  auto Push(ControlMsg& msg, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    ControlCount += 1;
+    LastControlCode = msg.Code;
+    co_return ErrorCode{};
+  }
+
+  std::size_t PacketCount = 0;
+  uint8_t LastPacketByte = 0;
+  std::size_t ControlCount = 0;
+  int LastControlCode = 0;
+
+private:
+  std::string _Name;
+};
+
+// Translating node that adds/subtracts headroom on Packet edges.
+class HeaderPrependNode final : public PipelineNodeBase, public PipelineSink<Packet> {
+public:
+  HeaderPrependNode(std::string name, std::size_t headerBytes, std::shared_ptr<PipelineSink<Packet>> next)
+      : _Name(std::move(name)), _HeaderBytes(headerBytes), _Next(std::move(next)) {}
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> override {
+    if (auto edge = MakePipelineEdge(_Next); edge.has_value()) {
+      return {std::move(*edge)};
+    }
+    return {};
+  }
+
+  [[nodiscard]] auto TranslateForwardConstraint(const std::optional<ConstraintBox>& input,
+                                                const PipelineEdgeInfo& outEdge) const
+      -> std::expected<ConstraintBox, ErrorCode> override {
+    if (!input.has_value() || outEdge.MessageType != std::type_index(typeid(Packet))) {
+      return outEdge.MakeDefaultConstraint();
+    }
+    auto pkt = input->Get<Packet>();
+    if (pkt.AvailableHeadroom < _HeaderBytes) {
+      return std::unexpected(Error(AppErrorCategory::kInvalidPacketReserved));
+    }
+    if (pkt.AvailableHeadroom != std::numeric_limits<std::size_t>::max()) {
+      pkt.AvailableHeadroom -= _HeaderBytes;
+    }
+    return ConstraintBox::Make<Packet>(pkt);
+  }
+
+  [[nodiscard]] auto TranslateBackwardConstraint(const PipelineEdgeInfo& /*outEdge*/,
+                                                 const ConstraintBox& outConstraint,
+                                                 std::type_index inputType) const
+      -> std::expected<std::optional<ConstraintBox>, ErrorCode> override {
+    if (inputType != std::type_index(typeid(Packet))) {
+      return std::nullopt;
+    }
+    auto pkt = outConstraint.Get<Packet>();
+    pkt.RequiredHeadroom += _HeaderBytes;
+    return ConstraintBox::Make<Packet>(pkt);
+  }
+
+  void SetNext(std::shared_ptr<PipelineSink<Packet>> next) { _Next = std::move(next); }
+
+  auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    if (!_Next) {
+      co_return ErrorCode{};
+    }
+    co_return co_await _Next->Push(packet, cancel);
+  }
+
+private:
+  std::string _Name;
+  std::size_t _HeaderBytes = 0;
+  std::shared_ptr<PipelineSink<Packet>> _Next;
+};
+
+// Test-only type-changing node: gathers Packet -> std::span<Packet>.
+class BatchNode final : public PipelineNodeBase, public PipelineSink<Packet> {
+public:
+  BatchNode(std::string name, std::size_t maxBatch, std::shared_ptr<PipelineSink<std::span<Packet>>> output)
+      : _Name(std::move(name)), _MaxBatch(maxBatch), _EffectiveBatch(maxBatch), _Output(std::move(output)) {}
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> override {
+    if (auto edge = MakePipelineEdge(_Output); edge.has_value()) {
+      return {std::move(*edge)};
+    }
+    return {};
+  }
+
+  [[nodiscard]] auto TranslateForwardConstraint(const std::optional<ConstraintBox>& input,
+                                                const PipelineEdgeInfo& outEdge) const
+      -> std::expected<ConstraintBox, ErrorCode> override {
+    if (outEdge.MessageType != std::type_index(typeid(std::span<Packet>))) {
+      return outEdge.MakeDefaultConstraint();
+    }
+    PacketConstraint perPacket;
+    if (input.has_value() && input->GetType() == std::type_index(typeid(Packet))) {
+      perPacket = input->Get<Packet>();
+    }
+    return ConstraintBox::Make<std::span<Packet>>(PacketBatchConstraint{
+        .PerPacket = perPacket,
+        .MaxBatchSize = _MaxBatch,
+    });
+  }
+
+  [[nodiscard]] auto TranslateBackwardConstraint(const PipelineEdgeInfo& /*outEdge*/,
+                                                 const ConstraintBox& outConstraint,
+                                                 std::type_index inputType) const
+      -> std::expected<std::optional<ConstraintBox>, ErrorCode> override {
+    if (inputType != std::type_index(typeid(Packet))) {
+      return std::nullopt;
+    }
+    const auto& batch = outConstraint.Get<std::span<Packet>>();
+    return ConstraintBox::Make<Packet>(batch.PerPacket);
+  }
+
+  auto OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge*/, const ConstraintBox& constraint)
+      -> ErrorCode override {
+    if (const auto* batch = constraint.TryGet<std::span<Packet>>(); batch != nullptr && batch->MaxBatchSize > 0) {
+      _EffectiveBatch = std::min(_MaxBatch, batch->MaxBatchSize);
+    }
+    return ErrorCode{};
+  }
+
+  [[nodiscard]] auto GetEffectiveBatch() const -> std::size_t { return _EffectiveBatch; }
+
+  auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    _Buffer.push_back(std::move(packet));
+    if (_Buffer.size() < _EffectiveBatch) {
+      co_return ErrorCode{};
+    }
+    std::span<Packet> span{_Buffer};
+    auto err = _Output ? co_await _Output->Push(span, cancel) : ErrorCode{};
+    _Buffer.clear();
+    co_return err;
+  }
+
+private:
+  std::string _Name;
+  std::size_t _MaxBatch = 1;
+  std::size_t _EffectiveBatch = 1;
+  std::vector<Packet> _Buffer;
+  std::shared_ptr<PipelineSink<std::span<Packet>>> _Output;
+};
+
+class BatchSink final : public PipelineNodeBase, public PipelineSink<std::span<Packet>> {
+public:
+  explicit BatchSink(std::string name, std::size_t requiredPerPacketHeadroom, std::size_t maxBatchSize)
+      : _Name(std::move(name)), _RequiredHeadroom(requiredPerPacketHeadroom), _MaxBatchSize(maxBatchSize) {}
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+
+  [[nodiscard]] auto GetRequiredInputConstraint(std::type_index inputType) const
+      -> std::optional<ConstraintBox> override {
+    if (inputType != std::type_index(typeid(std::span<Packet>))) {
+      return std::nullopt;
+    }
+    return ConstraintBox::Make<std::span<Packet>>(PacketBatchConstraint{
+        .PerPacket = PacketConstraint{.RequiredHeadroom = _RequiredHeadroom},
+        .MaxBatchSize = _MaxBatchSize,
+    });
+  }
+
+  auto Push(std::span<Packet>& batch, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    LastBatchSize = batch.size();
+    BatchesReceived += 1;
+    co_return ErrorCode{};
+  }
+
+  std::size_t LastBatchSize = 0;
+  std::size_t BatchesReceived = 0;
+
+private:
+  std::string _Name;
+  std::size_t _RequiredHeadroom = 0;
+  std::size_t _MaxBatchSize = 0;
 };
 
 } // namespace
@@ -256,7 +528,7 @@ TEST(PipelineGraphTest, FanInDirectSerializesConcurrentSendersAndSupportsCancel)
     auto sink = std::make_shared<SerializedCheckSink>("os_out");
     sink->ArmBlock();
 
-    auto fanIn = std::make_shared<FanInNode>("OsFanIn", sink);
+    auto fanIn = std::make_shared<FanInNode<Packet>>("OsFanIn", sink);
 
     Cancel cancel1;
     Cancel cancel2;
@@ -280,12 +552,10 @@ TEST(PipelineGraphTest, FanInDirectSerializesConcurrentSendersAndSupportsCancel)
     });
 
     co_await sink->WaitEntered();
-    // Cancel sender 2 while it is waiting for the fan-in lock.
     cancel2.Trigger();
     co_await current.Join(f2);
     EXPECT_EQ(err2, Error(AppErrorCategory::kOperationAborted));
 
-    // Release sender 1 so sender 3 proceeds next.
     sink->ReleaseBlock();
     co_await current.Join(f1);
     co_await current.Join(f3);
@@ -313,7 +583,7 @@ TEST(PipelineGraphTest, FanOutClonesToSecondariesAndIsolatesErrors) {
 
   bool passed = false;
   manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
-    auto fanOut = std::make_shared<FanOutNode>("tee", true);
+    auto fanOut = std::make_shared<FanOutNode<Packet>>("tee", true);
     auto primary = std::make_shared<RecordingSink>("primary");
     auto tapOk = std::make_shared<RecordingSink>("tap_ok");
     auto tapErr = std::make_shared<RecordingSink>("tap_err", std::make_error_code(std::errc::io_error));
@@ -376,7 +646,6 @@ TEST(PipelineGraphTest, ReplaceEndpointHotSwapsAndEofIsolatesBranch) {
 
     co_await epOld->PushIncoming(MakePacket(0x01, 2));
     co_await sink->WaitReceivedCount(1);
-    // Trigger EoF on sibling — main must continue unaffected.
     epSibling->CloseIncoming();
 
     EXPECT_FALSE(co_await graph->ReplaceEndpoint(nodeMain, epNew));
@@ -406,7 +675,7 @@ TEST(PipelineGraphTest, ReplaceEndpointHotSwapsAndEofIsolatesBranch) {
 
 TEST(PipelineGraphTest, NoReferenceCycleOnEndpointNode) {
   std::weak_ptr<EndpointNode> weakEpNode;
-  std::weak_ptr<PipelineNode> weakSink;
+  std::weak_ptr<PipelineSink<Packet>> weakSink;
   {
     auto ep = std::make_shared<MockQueueEndpoint>("ep");
     auto epNode = std::make_shared<EndpointNode>(ep);
@@ -433,7 +702,7 @@ TEST(PipelineGraphTest, TapNodeAndFanOutErrorPropagationAndMarkClone) {
   manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
     std::vector<uint8_t> observed;
     auto sink = std::make_shared<RecordingSink>("sink");
-    auto tap = std::make_shared<TapNode>(
+    auto tap = std::make_shared<TapNode<Packet>>(
         "tap", [&](const Packet& p) { observed.push_back(p.Data()[0]); }, sink);
 
     Cancel cancel;
@@ -443,10 +712,9 @@ TEST(PipelineGraphTest, TapNodeAndFanOutErrorPropagationAndMarkClone) {
     EXPECT_EQ(observed[0], 0x77);
     EXPECT_EQ(sink->GetReceived().size(), 1U);
 
-    // FanOut with isolateSecondaryErrors = false must propagate secondary error.
-    auto fanOut = std::make_shared<FanOutNode>("tee_strict", false);
+    auto fanOut = std::make_shared<FanOutNode<Packet>>("tee_strict", false);
     bool secondarySawMark = false;
-    auto tapMark = std::make_shared<TapNode>(
+    auto tapMark = std::make_shared<TapNode<Packet>>(
         "mark_check",
         [&](const Packet& p) {
           if (p.HasMark()) {
@@ -466,6 +734,161 @@ TEST(PipelineGraphTest, TapNodeAndFanOutErrorPropagationAndMarkClone) {
     EXPECT_TRUE(secondarySawMark);
     EXPECT_TRUE(primary->GetReceived().empty());
 
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, MultiTypeSinkAcceptsDistinctTypedEdges) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto multi = std::make_shared<MultiTypeSink>("multi");
+    std::shared_ptr<PipelineSink<Packet>> pktSink = multi;
+    std::shared_ptr<PipelineSink<ControlMsg>> ctrlSink = multi;
+
+    Cancel cancel;
+    Packet pkt = MakePacket(0xAB, 4);
+    ControlMsg ctrl{.Code = 99};
+    EXPECT_FALSE(co_await pktSink->Push(pkt, cancel));
+    EXPECT_FALSE(co_await ctrlSink->Push(ctrl, cancel));
+
+    EXPECT_EQ(multi->PacketCount, 1U);
+    EXPECT_EQ(multi->LastPacketByte, 0xAB);
+    EXPECT_EQ(multi->ControlCount, 1U);
+    EXPECT_EQ(multi->LastControlCode, 99);
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, HeadroomAccumulatesAndFanOutMergesAndDynamicAttachBumps) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto ep = std::make_shared<MockQueueEndpoint>("src");
+    EXPECT_FALSE(co_await ep->Start());
+    auto graph = std::make_shared<PipelineGraph>("HeadroomGraph");
+    EXPECT_FALSE(co_await graph->Start());
+
+    auto epNode = std::make_shared<EndpointNode>(ep, "srcNode");
+    auto fanOut = std::make_shared<FanOutNode<Packet>>("tee");
+    auto smallBranch = std::make_shared<RecordingSink>("small", ErrorCode{}, 2);
+    fanOut->AddTarget(smallBranch, true);
+
+    EXPECT_FALSE(co_await graph->AttachEndpoint(epNode, fanOut));
+    EXPECT_EQ(epNode->GetReadHeadroom(), 2U);
+
+    // Add a chained branch requiring 4 (prepend) + 3 (sink) = 7 bytes.
+    auto sink3 = std::make_shared<RecordingSink>("sink3", ErrorCode{}, 3);
+    auto prepend4 = std::make_shared<HeaderPrependNode>("prepend4", 4, sink3);
+    fanOut->AddTarget(prepend4, false);
+
+    // Re-resolve bumps headroom from 2 -> 7.
+    EXPECT_FALSE(graph->ResolveConstraints());
+    EXPECT_EQ(epNode->GetReadHeadroom(), 7U);
+
+    // CheckMessage detects undersized pre-bump packet vs properly sized packet.
+    PacketConstraint resolved{.RequiredHeadroom = epNode->GetReadHeadroom()};
+    EXPECT_EQ(MessageTraits<Packet>::CheckMessage(resolved, MakePacket(1, 4, 2)),
+              Error(AppErrorCategory::kInvalidPacketReserved));
+    EXPECT_FALSE(MessageTraits<Packet>::CheckMessage(resolved, MakePacket(1, 4, 7)));
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await ep->Stop());
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, HeadroomConflictAndCycleAreRejected) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto ep = std::make_shared<MockQueueEndpoint>("fixed_src");
+    EXPECT_FALSE(co_await ep->Start());
+    auto graph = std::make_shared<PipelineGraph>("ConflictGraph");
+    EXPECT_FALSE(co_await graph->Start());
+
+    // Fixed producer cap = 4 bytes, downstream requires 6 bytes -> rejected.
+    auto epNode = std::make_shared<EndpointNode>(ep, "fixedNode", 4);
+    auto sink = std::make_shared<RecordingSink>("sink6", ErrorCode{}, 6);
+    EXPECT_EQ(co_await graph->AttachEndpoint(epNode, sink), Error(AppErrorCategory::kInvalidPacketReserved));
+
+    // Cycle detection: nodeA -> nodeB -> nodeA.
+    auto nodeA = std::make_shared<HeaderPrependNode>("A", 2, nullptr);
+    auto nodeB = std::make_shared<HeaderPrependNode>("B", 2, nodeA);
+    nodeA->SetNext(nodeB);
+    auto epNodeUnbounded = std::make_shared<EndpointNode>(ep, "unboundedNode");
+    EXPECT_EQ(co_await graph->AttachEndpoint(epNodeUnbounded, nodeA),
+              std::make_error_code(std::errc::invalid_argument));
+    nodeA->SetNext(nullptr); // Break cycle for clean teardown.
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await ep->Stop());
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, BatchNodeTranslatesConstraintsAcrossMessageTypes) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto ep = std::make_shared<MockQueueEndpoint>("src");
+    EXPECT_FALSE(co_await ep->Start());
+    auto graph = std::make_shared<PipelineGraph>("BatchGraph");
+    EXPECT_FALSE(co_await graph->Start());
+
+    auto epNode = std::make_shared<EndpointNode>(ep, "srcNode");
+    auto batchSink = std::make_shared<BatchSink>("batch_sink", 5, 2);
+    auto batchNode = std::make_shared<BatchNode>("batcher", 8, batchSink);
+
+    EXPECT_FALSE(co_await graph->AttachEndpoint(epNode, batchNode));
+    // Backward translation propagated per-packet headroom 5 across Packet <-> std::span<Packet>.
+    EXPECT_EQ(epNode->GetReadHeadroom(), 5U);
+    // Downstream MaxBatchSize=2 clamped BatchNode's effective batch size from 8 -> 2.
+    EXPECT_EQ(batchNode->GetEffectiveBatch(), 2U);
+
+    Cancel cancel;
+    Packet p1 = MakePacket(1, 4, 5);
+    Packet p2 = MakePacket(2, 4, 5);
+    EXPECT_FALSE(co_await batchNode->Push(p1, cancel));
+    EXPECT_EQ(batchSink->BatchesReceived, 0U);
+    EXPECT_FALSE(co_await batchNode->Push(p2, cancel));
+    EXPECT_EQ(batchSink->BatchesReceived, 1U);
+    EXPECT_EQ(batchSink->LastBatchSize, 2U);
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await ep->Stop());
     passed = true;
     co_return;
   });

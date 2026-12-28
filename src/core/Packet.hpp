@@ -29,9 +29,8 @@ public:
 class Packet final {
 public:
   static constexpr const std::size_t kCapacity = 2048;
-  static constexpr const std::size_t kReservedFront = 2;
 
-  explicit Packet(const std::size_t length = kCapacity, const std::size_t offset = kReservedFront)
+  explicit Packet(const std::size_t length = kCapacity, const std::size_t offset = 0)
       : _Data(length + offset), _Offset(offset), _Length(length) {}
   ~Packet() {}
 

@@ -33,9 +33,9 @@ Defined in `LuaLibCommon.hpp`:
   - `Get(L, index)` delegates to `TryGet` and throws `std::runtime_error` on mismatch (never calls `luaL_checkudata`).
   - `Gc(L)` guards destruction with `if (auto* ptr = TryGet(L, 1)) { ptr->~Type(); }` so invalid userdata cannot trigger a `longjmp` or null dereference.
 - Polymorphic node acceptance is handled by `CheckLuaPipelineNode(lua_State* L, int index)`, which accepts:
-  - `LuaPipelineNode` (`std::shared_ptr<PipelineNode>`)
-  - `LuaFanInNode` (`std::shared_ptr<FanInNode>`)
-  - `LuaFanOutNode` (`std::shared_ptr<FanOutNode>`)
+  - `LuaPipelineNode` (`std::shared_ptr<PipelineSink<Packet>>`)
+  - `LuaFanInNode` (`std::shared_ptr<FanInNode<Packet>>`)
+  - `LuaFanOutNode` (`std::shared_ptr<FanOutNode<Packet>>`)
   - `LuaEndpointNode` (`std::shared_ptr<EndpointNode>`, automatically resolving to `GetOutputSink()`)
 
 ---
@@ -44,6 +44,7 @@ Defined in `LuaLibCommon.hpp`:
 
 ### C++ Primitive Layer
 - Registers constructors (`hole.graph`, `hole.endpoint_node`, `hole.is_endpoint_node`, `hole.filter_node` for single-filter `FilterNode(name, filter, next)`, `hole.fan_in`, `hole.fan_out`) and metatables for `Hole.graph`, `Hole.endpoint-node`, `Hole.pipeline-node`, `Hole.fan-in`, and `Hole.fan-out`.
+- All Lua pipeline node bindings are currently scoped to `Packet` (`PipelineSink<Packet>`, `FanInNode<Packet>`, `FanOutNode<Packet>`). Incompatible type checks and constraint failures from `AttachEndpoint()` throw C++ exceptions caught cleanly by `SafeCall` / `SafeYield` (no `longjmp` in C++).
 - `PushGraphSnapshot` converts `Interface::GraphSnapshot` into `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } }` and is shared between `graph:snapshot()` and `vpn_server:snapshot()`.
 
 ### `init.lua` Extension Mechanism

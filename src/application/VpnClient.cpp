@@ -122,7 +122,7 @@ VpnClient::RunningContext::RunningContext(VpnClient& parent, std::unique_ptr<Rou
       VpnSplitRule(std::move(vpnSplitRule)),
       Graph(std::make_shared<PipelineGraph>(std::format("VpnClientGraph[{}]", UdpDynMux->GetName()))),
       OsEndpoint(std::make_shared<EndpointNode>(Tun, std::format("OsEndpoint[{}]", Tun->GetName()))),
-      OsFanIn(std::make_shared<FanInNode>("OsFanIn", OsEndpoint->GetOutputSink())),
+      OsFanIn(std::make_shared<FanInNode<Packet>>("OsFanIn", OsEndpoint->GetOutputSink())),
       OutboundRouter(
           std::make_shared<VpnOutboundNode>("VpnOutboundRouter", *parent._ConnectionTracker, *Mode, parent._Sessions)) {
   UdpDynMux->SetChannelNotification(parent);
@@ -474,8 +474,8 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
             std::make_shared<EndpointNode>(data.Channel, std::format("SessionEndpoint[{}]", session->address));
 
         auto branchOut = branchNode->GetOutputSink();
-        std::shared_ptr<PipelineNode> outboundSink = branchOut;
-        std::shared_ptr<PipelineNode> inboundTarget =
+        std::shared_ptr<PipelineSink<Packet>> outboundSink = branchOut;
+        std::shared_ptr<PipelineSink<Packet>> inboundTarget =
             std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", session->address), *_ConnectionTracker,
                                              *_RunningContext->Mode, session, _RunningContext->OsFanIn);
 
@@ -502,6 +502,13 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
                                                   .InboundTarget = std::move(inboundTarget)};
       },
   });
+
+  if (session->State.IsState<VpnClientSession::State::kRunning>() && _RunningContext && _RunningContext->Graph) {
+    if (auto errConstraint = _RunningContext->Graph->ResolveConstraints(); errConstraint) {
+      BOOST_LOG_TRIVIAL(error) << GetName() << ": Constraint resolution failed after session established: "
+                               << errConstraint.message();
+    }
+  }
 }
 
 auto VpnClient::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> {

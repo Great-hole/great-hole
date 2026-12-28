@@ -16,13 +16,14 @@ Endpoints abstract data sources and sinks. They represent network interfaces, so
 Filters process packet payloads as they flow through pipelines.
 - **`FilterXor`**: Simple byte-wise XOR obfuscation filter.
 
-### 3. Directed Graph Pipeline (`PipelineGraph.hpp`)
-- **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for point-to-point and multi-input / multi-output topologies:
-  - **`PipelineNode` / `GraphWorkerNode`**: Minimal virtual datapath edge contract (`GetName()`, `Push(Packet&, Cancel&)`) and optional fiber-worker contract.
-  - **`EndpointNode`**: Pure single-caller adapter around `gh::Endpoint` (no internal mutex or queue).
-  - **`FanInNode`**: Direct-mode `N → 1` serializer (`Select`-cancellable `Omni::Fiber::Mutex`, plus `Drain()` for hot-swap synchronization).
-  - **`FanOutNode`**: Broadcast/tee `1 → N` node (clones packets to secondary targets, passes original to primary, optional error isolation).
-  - **`FilterNode` / `TapNode`**: Inline zero-copy transforms and read-only observers.
+### 3. Directed Graph Pipeline (`PipelineGraph.hpp`, `PipelineConstraint.hpp`)
+- **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for point-to-point and multi-input / multi-output topologies with build-time constraint negotiation:
+  - **`PipelineNodeBase` / `PipelineSink<Msg>` / `GraphWorkerNode`**: Split non-template graph metadata (`GetName()`, `GetDownstreamEdges()`, constraint translation hooks) from pure typed input ports (`Push(Msg&, Cancel&)`). Nodes supporting multiple message types inherit from multiple `PipelineSink<T>` bases.
+  - **`MessageTraits<Msg>` / `ConstraintBox`**: Static constraint schema per message type (`MergeForward`, `MergeBackward`, `IsSatisfiable`, `CheckMessage`, optional `Clone`). `PacketConstraint` negotiates headroom automatically (replacing hardcoded `Packet::kReservedFront`).
+  - **`EndpointNode`**: Pure single-caller adapter around `gh::Endpoint` (no internal mutex or queue). Allocates read packets with the negotiated `_ReadHeadroom`, which bumps automatically if a newly attached branch requires more headroom.
+  - **`FanInNode<Msg>`**: Direct-mode `N → 1` serializer (`Select`-cancellable `Omni::Fiber::Mutex`, plus `Drain()` for hot-swap synchronization).
+  - **`FanOutNode<Msg>`**: Broadcast/tee `1 → N` node (clones messages via `MessageTraits<Msg>::Clone` when defined, passes original to primary, optional error isolation).
+  - **`FilterNode` / `TapNode<Msg>`**: Inline zero-copy transforms and read-only observers.
 
 ### 4. Packet Builder & Parser (`PacketBuilder.hpp`)
 A header-only declarative framework for validating, building, and parsing binary packets at compile time.
