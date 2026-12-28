@@ -82,7 +82,7 @@ public:
         co_return Error(AppErrorCategory::kOperationAborted);
       }
       auto& filter = _Filters[_Reverse ? (_Filters.size() - 1 - idx) : idx];
-      auto errPipe = co_await filter->Pipe(packet, cancel);
+      auto errPipe = co_await (_Reverse ? filter->PipeReverse(packet, cancel) : filter->Pipe(packet, cancel));
       if (errPipe) {
         if (errPipe == Error(AppErrorCategory::kOperationAborted)) {
           co_return errPipe;
