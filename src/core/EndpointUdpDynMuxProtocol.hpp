@@ -11,15 +11,16 @@ enum class EnumChannel : uint16_t {
   kControlChannel = 0,
 };
 
-constexpr uint8_t kMajorVersion = 1;
+constexpr uint8_t kMajorVersion = 2;
 constexpr uint8_t kMinorVersion = 0;
 constexpr uint16_t kPatchVersion = 0;
 
 // Message Types
 enum class MsgType : uint8_t {
-  kInitiate = 0x01,
+  kInitiateReq = 0x01,
   kInitiateFail = 0x02,
   kKeepalive = 0x03,
+  kInitiateAck = 0x04,
   kInvalidPsk = 0x09,
   kInvalidChannel = 0x0a,
   kInvalidAddress = 0x0b
@@ -45,7 +46,9 @@ using FieldMinor = PacketFieldAlias<TagMinor, PacketFieldNumeric<uint8_t>>;
 using FieldPatch = PacketFieldAlias<TagPatch, PacketFieldNumeric<uint16_t>>;
 using FieldKeepaliveFlag = PacketFieldAlias<TagKeepaliveFlag, PacketFieldNumeric<uint8_t>>;
 
-using PacketInitiate =
+using PacketInitiateReq =
+    PacketComponentContainer<std::tuple<FieldPsk, FieldRxId, FieldMajor, FieldMinor, FieldPatch>, PacketComponentEnd>;
+using PacketInitiateAck =
     PacketComponentContainer<std::tuple<FieldPsk, FieldRxId, FieldPeerRxId, FieldMajor, FieldMinor, FieldPatch>,
                              PacketComponentEnd>;
 using PacketInitiateFail =
@@ -56,7 +59,8 @@ using PacketInvalidChannel = PacketComponentContainer<std::tuple<FieldChannel>, 
 using PacketInvalidAddress = PacketComponentContainer<std::tuple<FieldChannel>, PacketComponentEnd>;
 
 using PacketControl =
-    PacketComponentEnumMap<std::tuple<PacketComponentEnumMapEntry<MsgType::kInitiate, PacketInitiate>,
+    PacketComponentEnumMap<std::tuple<PacketComponentEnumMapEntry<MsgType::kInitiateReq, PacketInitiateReq>,
+                                      PacketComponentEnumMapEntry<MsgType::kInitiateAck, PacketInitiateAck>,
                                       PacketComponentEnumMapEntry<MsgType::kInitiateFail, PacketInitiateFail>,
                                       PacketComponentEnumMapEntry<MsgType::kKeepalive, PacketKeepalive>,
                                       PacketComponentEnumMapEntry<MsgType::kInvalidPsk, PacketInvalidPsk>,

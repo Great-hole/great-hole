@@ -75,8 +75,10 @@ graph LR
 
 - **`INVALID_CHANNEL` Reset**: If a running channel receives an `INVALID_CHANNEL` message from its peer, it resets its state to `State::kNegotiating` and clears its remote channel ID.
 - **Write Verification**: When writing data packets to a channel, the channel verifies that its internal state is `State::kRunning`. Otherwise, it returns `kInvalidPacketSession`.
-- **Negotiation Race Prevention**: During renegotiation (e.g., when a endpoint restarts and binds to the same port), the initiator sends `INITIATE` and waits for a response. The responder receives the message, sends its own `INITIATE` back, and transitions to `State::kRunning`. However, because sending is asynchronous, the initiator might reach `State::kRunning` first while the responder is still finishing its send coroutine and hasn't yet entered `State::kRunning`. Any data packet sent by the initiator at this exact instant will be received by the responder while it is still in `State::kNegotiating`, causing the packet to be rejected as `INVALID_CHANNEL`.
-  - _Fix for Tests_: Unit tests verifying renegotiation must wait until **both** endpoints have fully transitioned to `State::kRunning` before attempting to transmit data.
+- **Explicit `INITIATE_REQ` / `INITIATE_ACK` Handshake (Deadlock & Premature `kRunning` Prevention)**:
+  - **Unrepresentable Deadlock**: `DoWorkNegotiating()` only sends `INITIATE_REQ(_LocalRxId)`, which carries no `peerRxId` field at all. A peer unconditionally replies with `INITIATE_ACK(_LocalRxId, rxId)` upon receiving any valid `INITIATE_REQ`, preventing silent deadlocks caused by cached `_RemoteRxId`.
+  - **No Ping-Pong & Backoff Preservation**: `INITIATE_ACK` never triggers a reply. Inside `DoWorkNegotiating()`, the backoff timer is not reset when an incoming control packet leaves the channel in `State::kNegotiating`, so no redundant `INITIATE_REQ` is emitted immediately after replying `INITIATE_ACK`.
+  - **No Premature `kRunning`**: A channel only enters `State::kRunning` when receiving a valid `INITIATE_ACK` whose echoed `peerRxId == _LocalRxId` (with both IDs non-zero). Repeated `INITIATE_REQ` packets keep a `kNegotiating` channel in `State::kNegotiating`. When already `kRunning`, an `INITIATE_REQ` with matching `rxId` (retransmission or pure IP/port migration) keeps the channel in `State::kRunning` without `OnChannelClosed` oscillation, while a changed `rxId` (peer restart) transitions back to `State::kNegotiating` for mutual reconfirmation.
 
 ### Graceful Stop & Pipe Teardown Deadlock Prevention
 

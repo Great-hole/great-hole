@@ -106,8 +106,10 @@ private:
   auto CheckRateLimit(const boost::asio::ip::udp::endpoint& peer) -> bool;
   auto AllocateUniqueRxId() -> uint16_t;
 
-  auto SendControlInitiate(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk, uint16_t rxId,
-                           uint16_t peerRxId) -> Omni::Fiber::Coroutine<void>;
+  auto SendControlInitiateReq(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk, uint16_t rxId)
+      -> Omni::Fiber::Coroutine<void>;
+  auto SendControlInitiateAck(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk, uint16_t rxId,
+                              uint16_t peerRxId) -> Omni::Fiber::Coroutine<void>;
   auto SendControlInitiateFail(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk)
       -> Omni::Fiber::Coroutine<void>;
   auto SendControlKeepalive(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk, uint8_t flags)

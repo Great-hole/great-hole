@@ -93,26 +93,29 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
   auto duration = BackoffTimerDuration(kRandomnessPercent, kInit, kStep, kMaximum);
   while (!_Service.value()._Stop.IsTriggered()) {
     if (_Peer.has_value()) {
-      BOOST_LOG_TRIVIAL(info) << std::format("{} negotiating sending initiate Local({}:{}@{})", GetName(), _LocalRxId,
-                                             _RemoteRxId, boost::lexical_cast<std::string>(_Peer.value()));
-      co_await _Parent.SendControlInitiate(_Peer.value(), _Psk, _LocalRxId, _RemoteRxId);
+      BOOST_LOG_TRIVIAL(info) << std::format("{} negotiating sending initiate_req Local({}@{})", GetName(), _LocalRxId,
+                                             boost::lexical_cast<std::string>(_Peer.value()));
+      co_await _Parent.SendControlInitiateReq(_Peer.value(), _Psk, _LocalRxId);
       boost::asio::steady_timer timer(_Parent._Socket.get_executor());
       timer.expires_after(duration());
-      auto [stopped, state, err] = co_await Omni::Fiber::Select(
-          Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(),
-                                  [&]() -> ErrorCode { return Error(AppErrorCategory::kOperationAborted); }),
-          Omni::Fiber::SelectPair(_ControlPacket.GetConsumer(),
-                                  [&](auto info) -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
-                                    assert(info.has_value() && "Pipe should never ends");
-                                    auto [peer, packet] = std::move(info.value());
-                                    // FIXME: there are gcc bugs which causes packet object leaks
-                                    co_return co_await HandleControlPacket(peer, packet);
-                                  }),
-          Omni::Fiber::SelectPair(timer.async_wait(_Service.value()._Stop.AsioSlot()()),
-                                  Omni::Fiber::AsioApply([](auto err) -> auto { return err; })));
-      if (state.has_value()) {
-        if (state.value() != State::kNegotiating) {
+      while (!_Service.value()._Stop.IsTriggered()) {
+        auto [stopped, state, err] = co_await Omni::Fiber::Select(
+            Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(),
+                                    [&]() -> ErrorCode { return Error(AppErrorCategory::kOperationAborted); }),
+            Omni::Fiber::SelectPair(_ControlPacket.GetConsumer(),
+                                    [&](auto info) -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
+                                      assert(info.has_value() && "Pipe should never ends");
+                                      auto [peer, packet] = std::move(info.value());
+                                      // FIXME: there are gcc bugs which causes packet object leaks
+                                      co_return co_await HandleControlPacket(peer, packet);
+                                    }),
+            Omni::Fiber::SelectPair(timer.async_wait(_Service.value()._Stop.AsioSlot()()),
+                                    Omni::Fiber::AsioApply([](auto err) -> auto { return err; })));
+        if (state.has_value() && state.value() != State::kNegotiating) {
           co_return state.value();
+        }
+        if (err.has_value() || stopped) {
+          break;
         }
       }
     } else if (_PeerResolver) {
@@ -249,7 +252,53 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
           packet.Data()}(Overload{
           [&](C<EnumChannel::kControlChannel>) -> auto {
             return Overload{
-                [&](C<MsgType::kInitiate>) -> auto {
+                [&](C<MsgType::kInitiateReq>) -> auto {
+                  return [&](auto pskSpan, auto rxId, auto major, auto minor, auto patch) -> auto {
+                    UdpDynMux::PskType psk;
+                    std::copy(pskSpan.begin(), pskSpan.end(), psk.begin());
+                    return [this, now, &peer, psk, rxId, major,
+                            minor, patch] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
+                      // Validate version compatibility
+                      if (major != kMajorVersion || minor != kMinorVersion) {
+                        BOOST_LOG_TRIVIAL(warning) << std::format(
+                            "{} received incompatible INITIATE_REQ: version {}.{}.{} (expected: {}.{}.x)", GetName(),
+                            major, minor, patch, kMajorVersion, kMinorVersion);
+                        co_await _Parent.SendControlInitiateFail(peer, psk);
+                        co_return State::kStopping;
+                      }
+                      if (rxId == 0) {
+                        BOOST_LOG_TRIVIAL(warning)
+                            << std::format("{} received invalid INITIATE_REQ with rxId=0 from {}", GetName(),
+                                           boost::lexical_cast<std::string>(peer));
+                        co_return _State;
+                      }
+
+                      if (_Peer.has_value()) {
+                        BOOST_LOG_TRIVIAL(info)
+                            << std::format("{} received initiate_req: Local({}:{}@{}) Peer({}@{})", GetName(),
+                                           _LocalRxId, _RemoteRxId, boost::lexical_cast<std::string>(_Peer.value()),
+                                           rxId, boost::lexical_cast<std::string>(peer));
+                      } else {
+                        BOOST_LOG_TRIVIAL(info)
+                            << std::format("{} received initiate_req: Local({}:{}@<none>) Peer({}@{})", GetName(),
+                                           _LocalRxId, _RemoteRxId, rxId, boost::lexical_cast<std::string>(peer));
+                      }
+
+                      const bool rxIdMatches = (rxId == _RemoteRxId);
+                      const bool peerMatches = (rxIdMatches && _Peer == peer);
+                      _LastSeen = now;
+                      if (!peerMatches) {
+                        _RemoteRxId = rxId;
+                        _Peer = peer; // peer address is strictly updated only on valid INITIATE_REQ / INITIATE_ACK
+                      }
+
+                      co_await _Parent.SendControlInitiateAck(peer, psk, _LocalRxId, rxId);
+
+                      co_return (_State == State::kRunning && rxIdMatches) ? State::kRunning : State::kNegotiating;
+                    };
+                  };
+                },
+                [&](C<MsgType::kInitiateAck>) -> auto {
                   return [&](auto pskSpan, auto rxId, auto peerRxId, auto major, auto minor, auto patch) -> auto {
                     UdpDynMux::PskType psk;
                     std::copy(pskSpan.begin(), pskSpan.end(), psk.begin());
@@ -257,35 +306,42 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                             patch] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                       // Validate version compatibility
                       if (major != kMajorVersion || minor != kMinorVersion) {
-                        BOOST_LOG_TRIVIAL(warning)
-                            << std::format("{} received incompatible INITIATE: version {}.{}.{} (expected: {}.{}.x)",
-                                           GetName(), major, minor, patch, kMajorVersion, kMinorVersion);
+                        BOOST_LOG_TRIVIAL(warning) << std::format(
+                            "{} received incompatible INITIATE_ACK: version {}.{}.{} (expected: {}.{}.x)", GetName(),
+                            major, minor, patch, kMajorVersion, kMinorVersion);
                         co_await _Parent.SendControlInitiateFail(peer, psk);
                         co_return State::kStopping;
+                      }
+                      if (rxId == 0 || peerRxId == 0) {
+                        BOOST_LOG_TRIVIAL(warning)
+                            << std::format("{} received invalid INITIATE_ACK(rxId={}, peerRxId={}) from {}", GetName(),
+                                           rxId, peerRxId, boost::lexical_cast<std::string>(peer));
+                        co_return _State;
                       }
 
                       if (_Peer.has_value()) {
                         BOOST_LOG_TRIVIAL(info)
-                            << std::format("{} received initiate: Local({}:{}@{}) Peer({}:{}@{})", GetName(),
+                            << std::format("{} received initiate_ack: Local({}:{}@{}) Peer({}:{}@{})", GetName(),
                                            _LocalRxId, _RemoteRxId, boost::lexical_cast<std::string>(_Peer.value()),
                                            peerRxId, rxId, boost::lexical_cast<std::string>(peer));
                       } else {
                         BOOST_LOG_TRIVIAL(info) << std::format(
-                            "{} received initiate: Local({}:{}@<none>) Peer({}:{}@{})", GetName(), _LocalRxId,
+                            "{} received initiate_ack: Local({}:{}@<none>) Peer({}:{}@{})", GetName(), _LocalRxId,
                             _RemoteRxId, peerRxId, rxId, boost::lexical_cast<std::string>(peer));
                       }
-                      bool myRxMatches = (peerRxId == _LocalRxId);
-                      bool peerRxMatches = (rxId == _RemoteRxId && _Peer == peer);
+
+                      if (peerRxId != _LocalRxId) {
+                        BOOST_LOG_TRIVIAL(warning)
+                            << std::format("{} ignoring INITIATE_ACK with mismatched peerRxId={} (expected {})",
+                                           GetName(), peerRxId, _LocalRxId);
+                        co_return _State;
+                      }
+
                       _LastSeen = now;
-                      if (!peerRxMatches) {
-                        _RemoteRxId = rxId;
-                        _Peer = peer; // peer address is strictly updated only on receiving INITIATE
-                      }
+                      _RemoteRxId = rxId;
+                      _Peer = peer; // peer address is strictly updated only on valid INITIATE_REQ / INITIATE_ACK
 
-                      if (!myRxMatches) {
-                        co_await _Parent.SendControlInitiate(peer, psk, _LocalRxId, _RemoteRxId);
-                      }
-
+                      // Never reply to INITIATE_ACK: terminates handshake without ping-pong.
                       co_return State::kRunning;
                     };
                   };
@@ -538,7 +594,14 @@ auto UdpDynMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
                 Overload{
                     [&](C<EnumChannel::kControlChannel>) -> auto {
                       return Overload{
-                          [&](C<MsgType::kInitiate>) -> auto {
+                          [&](C<MsgType::kInitiateReq>) -> auto {
+                            return [&](auto psk, auto /*rxId*/, auto /*major*/, auto /*minor*/, auto /*patch*/) -> auto {
+                              UdpDynMux::PskType pskArr;
+                              std::copy(psk.begin(), psk.end(), pskArr.begin());
+                              return std::variant<UdpDynMux::PskType, uint16_t, std::monostate>{pskArr};
+                            };
+                          },
+                          [&](C<MsgType::kInitiateAck>) -> auto {
                             return [&](auto psk, auto /*rxId*/, auto /*peerRxId*/, auto /*major*/, auto /*minor*/,
                                        auto /*patch*/) -> auto {
                               UdpDynMux::PskType pskArr;
@@ -655,12 +718,22 @@ auto UdpDynMux::CheckRateLimit(const boost::asio::ip::udp::endpoint& peer) -> bo
   return true;
 }
 
-auto UdpDynMux::SendControlInitiate(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk,
-                                    uint16_t rxId, uint16_t peerRxId) -> Omni::Fiber::Coroutine<void> {
+auto UdpDynMux::SendControlInitiateReq(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk,
+                                       uint16_t rxId) -> Omni::Fiber::Coroutine<void> {
+  constexpr size_t kSize = 25; // 2 + 1 + 16 + 2 + 1 + 1 + 2
+  auto buf = std::make_shared<std::array<uint8_t, kSize>>();
+  PacketBuilder<PacketUdpDynMux, 0> builder(*buf);
+  builder(ToC<EnumChannel::kControlChannel>())(ToC<MsgType::kInitiateReq>())(
+      std::span<const uint8_t, 16>(psk), rxId, kMajorVersion, kMinorVersion, kPatchVersion);
+  co_await _Socket.async_send_to(boost::asio::buffer(*buf), peer, Omni::Fiber::AsioUseFiber);
+}
+
+auto UdpDynMux::SendControlInitiateAck(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk,
+                                       uint16_t rxId, uint16_t peerRxId) -> Omni::Fiber::Coroutine<void> {
   constexpr size_t kSize = 27; // 2 + 1 + 16 + 2 + 2 + 1 + 1 + 2
   auto buf = std::make_shared<std::array<uint8_t, kSize>>();
   PacketBuilder<PacketUdpDynMux, 0> builder(*buf);
-  builder(ToC<EnumChannel::kControlChannel>())(ToC<MsgType::kInitiate>())(
+  builder(ToC<EnumChannel::kControlChannel>())(ToC<MsgType::kInitiateAck>())(
       std::span<const uint8_t, 16>(psk), rxId, peerRxId, kMajorVersion, kMinorVersion, kPatchVersion);
   co_await _Socket.async_send_to(boost::asio::buffer(*buf), peer, Omni::Fiber::AsioUseFiber);
 }

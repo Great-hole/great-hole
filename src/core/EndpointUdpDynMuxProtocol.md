@@ -22,12 +22,11 @@ Under this protocol, the receiving Channel ID can be different on each end:
 
 For any packet starting with `0x0000`, the 3rd byte specifies the **Message Type**. All control messages (except `INVALID_CHANNEL` and `INVALID_ADDRESS`) are authenticated/identified via a **16-byte Pre-Shared Key (PSK)** located starting at byte 3 (offset `3` to `18`).
 
-### `0x01`: `INITIATE`
-- **Format**: `[2-bytes: 0x0000] [1-byte: 0x01] [16-bytes: PSK] [2-byte: My Rx Channel ID] [2-byte: Peer Rx Channel ID] [1-byte: Major] [1-byte: Minor] [2-byte: Patch]`
-- **My Rx Channel ID**: Big-endian 16-bit integer (1-65535).
-- **Peer Rx Channel ID**: Big-endian 16-bit integer (or `0` if unknown).
-- **Major / Minor / Patch**: Protocol version info.
-- **Purpose**: Initiates negotiation, requests/announces Rx IDs, serves as session migration trigger, and negotiates version compatibility.
+### `0x01`: `INITIATE_REQ`
+- **Format**: `[2-bytes: 0x0000] [1-byte: 0x01] [16-bytes: PSK] [2-byte: My Rx Channel ID] [1-byte: Major] [1-byte: Minor] [2-byte: Patch]`
+- **My Rx Channel ID**: Big-endian 16-bit integer (1-65535; `0` is invalid and ignored).
+- **Major / Minor / Patch**: Protocol version info (current version: `2.0.0`).
+- **Purpose**: Initiates negotiation, announces the sender's Rx Channel ID, triggers session migration on a new endpoint/ID, and requests a stateless `INITIATE_ACK` reply.
 
 ### `0x02`: `INITIATE_FAIL`
 - **Format**: `[2-bytes: 0x0000] [1-byte: 0x02] [16-bytes: PSK] [1-byte: Major] [1-byte: Minor] [2-byte: Patch]`
@@ -42,6 +41,12 @@ For any packet starting with `0x0000`, the 3rd byte specifies the **Message Type
   1. Initiator sends keepalive with `Ping=1, Pong=0`.
   2. Receiver responds with `Ping=1, Pong=1` (acting as a Pong and starting its own Ping).
   3. Initiator responds with `Ping=0, Pong=1` (completing RTT measurement on both ends).
+
+### `0x04`: `INITIATE_ACK`
+- **Format**: `[2-bytes: 0x0000] [1-byte: 0x04] [16-bytes: PSK] [2-byte: My Rx Channel ID] [2-byte: Peer Rx Channel ID] [1-byte: Major] [1-byte: Minor] [2-byte: Patch]`
+- **My Rx Channel ID**: Big-endian 16-bit integer (1-65535; `0` is invalid and ignored).
+- **Peer Rx Channel ID**: Echoed big-endian 16-bit integer from the peer's `INITIATE_REQ` (1-65535; `0` is invalid and ignored).
+- **Purpose**: Stateless reply to `INITIATE_REQ`. Confirms receipt of the peer's Rx Channel ID and announces the responder's own Rx Channel ID. Receivers never reply to `INITIATE_ACK`.
 
 ### `0x09`: `INVALID_PSK`
 - **Format**: `[2-bytes: 0x0000] [1-byte: 0x09] [16-bytes: PSK]`
@@ -67,10 +72,12 @@ For any packet starting with `0x0000`, the 3rd byte specifies the **Message Type
                                 [running] -------------+
 ```
 
-- **Negotiation**: Retries sending `INITIATE` every 1 second until the peer responds with compatible `INITIATE`.
-- **Version Compatibility**: On receiving `INITIATE`, we check if the peer's major and minor version matches ours. If not compatible, we respond with `INITIATE_FAIL` and stop/fail the channel.
-- **Peer Address Updates**: The peer address is strictly updated only upon receiving a valid `INITIATE` packet.
-- **Simultaneous Start**: If both ends initiate negotiation simultaneously, both send `INITIATE` and receive each other's Rx IDs, transitioning directly to `kRunning`.
+- **Negotiation**: While in `kNegotiating`, periodically sends `INITIATE_REQ(My Rx ID)` using exponential backoff until receiving a matching `INITIATE_ACK(Peer Rx ID, My Rx ID)`.
+- **Stateless Reply**: Upon receiving a valid `INITIATE_REQ(rxId)`, the receiver updates its peer endpoint / remote Rx ID and unconditionally replies with `INITIATE_ACK(_LocalRxId, rxId)`. If it is already in `kRunning` and `rxId == _RemoteRxId` (including pure IP/port migration), it stays in `kRunning`; if `rxId != _RemoteRxId` (peer restart) or it was negotiating, it stays in (or transitions to) `kNegotiating`.
+- **No Reply to ACK**: Upon receiving a valid `INITIATE_ACK(rxId, peerRxId)` where `peerRxId == _LocalRxId`, the receiver updates its peer endpoint / remote Rx ID and transitions to `kRunning`. It never replies to `INITIATE_ACK`.
+- **Version Compatibility**: On receiving `INITIATE_REQ` or `INITIATE_ACK`, we check if the peer's major and minor version matches ours. If not compatible, we respond with `INITIATE_FAIL` and stop/fail the channel.
+- **Peer Address Updates**: The peer address is strictly updated only upon receiving a valid `INITIATE_REQ` or matching `INITIATE_ACK` packet.
+- **Simultaneous Start**: If both ends initiate negotiation simultaneously, both send `INITIATE_REQ`, both statelessly reply with `INITIATE_ACK`, and both transition to `kRunning` upon receiving the peer's `INITIATE_ACK`.
 - **Keepalive**: Both sides periodically send `KEEPALIVE` with a random delay. Receiving a Keepalive with Pong flag allows calculation of RTT.
 - **Error & Migration handling**:
   - Receiving a data packet with mismatched peer IP/port triggers `INVALID_ADDRESS` (if channel ID is known) or `INVALID_CHANNEL` (if channel ID is unknown).
