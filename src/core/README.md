@@ -10,6 +10,8 @@ Endpoints abstract data sources and sinks. They represent network interfaces, so
 - **`EndpointTunSplitIp`**: Routes traffic between a virtual TUN device and multiple channels based on destination IP address routing rules.
 - **`EndpointUdp`**: Standard UDP socket endpoint.
 - **`EndpointUdpMux`**: A static multiplexed UDP endpoint supporting multiple virtual channels over a single UDP socket.
+- **`EndpointTcpPool`** (`EndpointTcpPool.hpp`): Multi-connection framed TCP pool endpoint (`TcpPool` / `TcpPool::Channel`) with zero-dependency PSK HMAC-SHA256 + 512-slot replay-protected handshake, tarpit defense, 5-tuple flow pinning, 512-packet non-IP burst striping, super-record coalescing, 3-tier AQM tail-drop, and staggered `kGoAway` rotation.
+- **`EndpointFakeTcp`** (`EndpointFakeTcp.hpp`, `IPv4TcpPacket.hpp`): Cross-platform user-space stateful TCP packet engine (`FakeTcp` / `FakeTcp::Channel`) composed over any L3 carrier `Endpoint` (e.g. `Tun`, `WinDivert`, or virtual wire), eliminating TCP-over-TCP head-of-line blocking via segment-aligned framing with 0-RTT out-of-order direct delivery, RFC 2018 SACK selective hole-patching, TLP/RTO recovery, and RTT-inflation token-bucket pacing.
 - **`EndpointUdpDynMux`**: A dynamic multiplexed UDP endpoint that negotiates channels and parameters dynamically.
 
 ### 2. Filters (`Filter.hpp`)
