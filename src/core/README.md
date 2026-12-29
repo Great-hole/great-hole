@@ -24,6 +24,7 @@ Filters process packet payloads as they flow through pipelines.
   - **`FanInNode<Msg>`**: Direct-mode `N → 1` serializer (`Select`-cancellable `Omni::Fiber::Mutex`, plus `Drain()` for hot-swap synchronization).
   - **`FanOutNode<Msg>`**: Broadcast/tee `1 → N` node (clones messages via `MessageTraits<Msg>::Clone` when defined, passes original to primary, optional error isolation).
   - **`FilterNode` / `TapNode<Msg>`**: Inline zero-copy transforms and read-only observers.
+  - **`PacketOperator` / `PacketOperatorNode`** (`PacketOperator.hpp`, `PacketOperatorNode.hpp`): Reusable boundary isolating pure synchronous stateful/timed `1 → 0..N` packet algorithms (`OnPacket`, `OnTimer` returning `Output { Packets, NextDeadline }`, optional `SetOutputHeadroom`) from `PipelineGraph` execution, deadline-driven `steady_timer` management, `Wake()` cross-direction signaling, and headroom constraint negotiation.
 
 ### 4. Packet Builder & Parser (`PacketBuilder.hpp`)
 A header-only declarative framework for validating, building, and parsing binary packets at compile time.

@@ -57,6 +57,18 @@ template <> struct MessageTraits<Packet> {
     return ErrorCode{};
   }
 
+  static void EnsureMessage(const Constraint& constraint, Packet& packet) {
+    if (constraint.RequiredHeadroom == 0 || packet.FrontSpace() >= constraint.RequiredHeadroom) {
+      return;
+    }
+    Packet padded(packet.DataSize(), constraint.RequiredHeadroom);
+    std::ranges::copy(packet.Data(), padded.Data().begin());
+    if (packet.HasMark()) {
+      padded.SetMark(packet._Mark);
+    }
+    packet = std::move(padded);
+  }
+
   static auto Clone(const Packet& src) -> Packet {
     Packet copy(src._Length, src._Offset);
     auto srcSpan = src.Data();

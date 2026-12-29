@@ -20,6 +20,7 @@ foreach(suffix "" "-asan")
     EndpointUdp.cpp
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
+    PacketOperatorNode.cpp
     PipelineGraph.cpp
     UtilConsole.cpp
   )

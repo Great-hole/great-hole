@@ -90,6 +90,11 @@ auto PipelineGraph::AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
     co_return Error(AppErrorCategory::kOperationAborted);
   }
   auto res = co_await RunInService([this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
+    if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(worker); pipeNode) {
+      if (auto errConstraint = ResolveConstraintsFor(std::nullopt, pipeNode); errConstraint) {
+        co_return errConstraint;
+      }
+    }
     co_return co_await SpawnWorkerOnControlFiber(worker);
   });
   if (!res.has_value()) {
@@ -179,8 +184,8 @@ auto PipelineGraph::RunOnControlFiber(std::function<Omni::Fiber::Coroutine<Error
 
 auto PipelineGraph::ResolveConstraints() -> ErrorCode { return ResolveConstraintsFor(std::nullopt); }
 
-auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot)
-    -> ErrorCode {
+auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot,
+                                          const std::shared_ptr<PipelineNodeBase>& pendingWorkerNode) -> ErrorCode {
   struct EdgeRecord {
     std::size_t Id = 0;
     std::shared_ptr<PipelineNodeBase> FromNode;
@@ -230,10 +235,15 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
   for (const auto& entry : _Workers) {
     if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
       visitRoot(*epNode);
+    } else if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
+      registerNode(pipeNode);
     }
   }
   if (pendingRoot.has_value()) {
     visitRoot(pendingRoot->get());
+  }
+  if (pendingWorkerNode) {
+    registerNode(pendingWorkerNode);
   }
 
   // BFS over reachable PipelineNodeBase nodes.
@@ -467,6 +477,10 @@ auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
             queue.push_back(std::move(targetBase));
           }
         }
+      }
+    } else if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
+      if (visited.insert(pipeNode).second) {
+        queue.push_back(std::move(pipeNode));
       }
     }
   }

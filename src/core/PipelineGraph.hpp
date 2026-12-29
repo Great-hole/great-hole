@@ -75,7 +75,8 @@ private:
     }
   };
 
-  auto ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot) -> ErrorCode;
+  auto ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot,
+                             const std::shared_ptr<PipelineNodeBase>& pendingWorkerNode = nullptr) -> ErrorCode;
   auto SpawnWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto StopWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
 
