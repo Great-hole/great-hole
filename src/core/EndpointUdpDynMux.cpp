@@ -1,4 +1,5 @@
 #include "EndpointUdpDynMux.hpp"
+#include "UdpBatchSend.hpp"
 
 #include <algorithm>
 #include <array>
@@ -239,6 +240,30 @@ auto UdpDynMux::Channel::Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::C
   packet.PushFront(_RemoteRxId);
 
   co_return co_await _Parent.WriteTo(_Peer.value(), packet, cancel);
+}
+
+auto UdpDynMux::Channel::WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  packetsWritten = 0;
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+  if (cancel.IsTriggered() || ServiceBase::_State != ServiceBase::State::kRunning) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  if (_State != State::kRunning || !_Peer.has_value() || _RemoteRxId == 0) {
+    co_return Error(AppMinorErrorCategory::kInvalidPacketSession);
+  }
+  // Validate headroom on all packets before mutating any packet in the batch.
+  for (const auto& packet : packets) {
+    if (packet._Offset < sizeof(uint16_t)) {
+      co_return Error(AppErrorCategory::kInvalidPacketReserved);
+    }
+  }
+  for (auto& packet : packets) {
+    packet.PushFront(_RemoteRxId);
+  }
+  co_return co_await _Parent.WriteBatchTo(_Peer.value(), packets, packetsWritten, cancel);
 }
 
 auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer, Packet& packet)
@@ -704,6 +729,14 @@ auto UdpDynMux::WriteTo(boost::asio::ip::udp::endpoint peer, Packet& packet, Can
       co_await _Socket.async_send_to(boost::asio::const_buffer(packet), peer, cancel.AsioSlot()());
   assert(err || bytes_transferred == packet._Length);
   co_return err;
+}
+
+auto UdpDynMux::WriteBatchTo(boost::asio::ip::udp::endpoint peer, std::span<Packet> packets,
+                             std::size_t& packetsWritten, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await UdpSendBatch(_Socket, peer, packets, packetsWritten, cancel,
+                                  [this, &peer](Packet& pkt, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
+                                    co_return co_await WriteTo(peer, pkt, c);
+                                  });
 }
 
 auto UdpDynMux::CheckRateLimit(const boost::asio::ip::udp::endpoint& peer) -> bool {

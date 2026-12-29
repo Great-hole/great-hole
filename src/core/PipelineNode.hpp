@@ -139,11 +139,13 @@ public:
 
 class FilterNode final : public PipelineNodeBase, public PipelineSink<Packet> {
 public:
-  FilterNode(std::string name, std::shared_ptr<Filter> filter, std::shared_ptr<PipelineSink<Packet>> next)
-      : _Name(std::move(name)), _Filter(std::move(filter)), _Next(std::move(next)) {}
+  FilterNode(std::string name, std::shared_ptr<Filter> filter, std::shared_ptr<PipelineSink<Packet>> next,
+             bool reverse = false)
+      : _Name(std::move(name)), _Filter(std::move(filter)), _Next(std::move(next)), _Reverse(reverse) {}
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
   [[nodiscard]] auto GetNext() const -> std::shared_ptr<PipelineSink<Packet>> { return _Next; }
+  [[nodiscard]] auto IsReverse() const -> bool { return _Reverse; }
   [[nodiscard]] auto GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> override {
     if (auto edge = MakePipelineEdge(_Next); edge.has_value()) {
       return {std::move(*edge)};
@@ -151,12 +153,42 @@ public:
     return {};
   }
 
+  [[nodiscard]] auto TranslateForwardConstraint(const std::optional<ConstraintBox>& input,
+                                                const PipelineEdgeInfo& outEdge) const
+      -> std::expected<ConstraintBox, ErrorCode> override {
+    if (!input.has_value() || outEdge.MessageType != std::type_index(typeid(Packet))) {
+      return outEdge.MakeDefaultConstraint();
+    }
+    const std::size_t need = _Filter ? _Filter->GetRequiredHeadroom(_Reverse) : 0;
+    auto pkt = input->Get<Packet>();
+    if (pkt.AvailableHeadroom < need) {
+      return std::unexpected(Error(AppErrorCategory::kInvalidPacketReserved));
+    }
+    if (pkt.AvailableHeadroom != std::numeric_limits<std::size_t>::max()) {
+      pkt.AvailableHeadroom -= need;
+    }
+    return ConstraintBox::Make<Packet>(pkt);
+  }
+
+  [[nodiscard]] auto TranslateBackwardConstraint(const PipelineEdgeInfo& /*outEdge*/,
+                                                 const ConstraintBox& outConstraint,
+                                                 std::type_index inputType) const
+      -> std::expected<std::optional<ConstraintBox>, ErrorCode> override {
+    if (inputType != std::type_index(typeid(Packet))) {
+      return std::nullopt;
+    }
+    const std::size_t need = _Filter ? _Filter->GetRequiredHeadroom(_Reverse) : 0;
+    auto pkt = outConstraint.Get<Packet>();
+    pkt.RequiredHeadroom += need;
+    return ConstraintBox::Make<Packet>(pkt);
+  }
+
   auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
     if (_Filter) {
       if (cancel.IsTriggered()) {
         co_return Error(AppErrorCategory::kOperationAborted);
       }
-      auto errPipe = co_await _Filter->Pipe(packet, cancel);
+      auto errPipe = co_await (_Reverse ? _Filter->PipeReverse(packet, cancel) : _Filter->Pipe(packet, cancel));
       if (errPipe) {
         if (errPipe == Error(AppErrorCategory::kOperationAborted)) {
           co_return errPipe;
@@ -179,6 +211,7 @@ private:
   std::string _Name;
   std::shared_ptr<Filter> _Filter;
   std::shared_ptr<PipelineSink<Packet>> _Next;
+  bool _Reverse = false;
 };
 
 template <typename Msg> class TapNode final : public PipelineNodeBase, public PipelineSink<Msg> {

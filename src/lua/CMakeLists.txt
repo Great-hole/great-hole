@@ -27,11 +27,15 @@ foreach(suffix "" "-asan")
     LuaInterface.cpp
     LuaLib.cpp
     LuaLibEndpoint.cpp
+    LuaLibFec.cpp
     LuaLibFilter.cpp
     LuaLibPipelineGraph.cpp
+    LuaLibFakeTcp.cpp
+    LuaLibTcpPool.cpp
     LuaLibUdp.cpp
     LuaLibUdpDynMux.cpp
     LuaLibUdpMux.cpp
+    LuaLibStats.cpp
     LuaLibTunSplitIp.cpp
     LuaLibVpnServer.cpp
   )

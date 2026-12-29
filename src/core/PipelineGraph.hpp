@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 
 #include "Cancel.hpp"
@@ -34,6 +35,9 @@ public:
 
   // Control-plane worker & endpoint lifecycle (safe to call from any fiber while running).
   auto AttachEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<PipelineSink<Packet>> readTarget)
+      -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto AttachEndpoint(std::shared_ptr<EndpointNode> epNode,
+                      std::shared_ptr<PipelineSink<std::span<Packet>>> batchReadTarget)
       -> Omni::Fiber::Coroutine<ErrorCode>;
   auto DetachEndpoint(std::shared_ptr<EndpointNode> epNode) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto ReplaceEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<Endpoint> newEndpoint)

@@ -3,7 +3,9 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <cstddef>
 #include <memory>
+#include <span>
 #include <optional>
 #include <random>
 
@@ -91,6 +93,8 @@ public:
   auto RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(boost::asio::ip::udp::endpoint peer, Packet& packet, Cancel& cancel)
       -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto WriteBatchTo(boost::asio::ip::udp::endpoint peer, std::span<Packet> packets,
+                    std::size_t& packetsWritten, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
 
   auto GetName() const -> std::string override;
@@ -163,6 +167,8 @@ public:
   [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint16_t); }
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
   UdpDynMux& _Parent;

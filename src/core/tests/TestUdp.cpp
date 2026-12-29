@@ -505,3 +505,47 @@ TEST(UdpFiberTest, CreateChannelFromResolverEndpoint) {
   RunEventLoop(io);
   EXPECT_TRUE(testPassed);
 }
+
+TEST(UdpTest, WriteBatchSendsAllPackets) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+  bool passed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto sender = std::make_shared<Udp>(io.get_executor(), boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto receiver = std::make_shared<Udp>(io.get_executor(), boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    EXPECT_FALSE(co_await sender->Start());
+    EXPECT_FALSE(co_await receiver->Start());
+
+    auto tx = co_await sender->CreateChannel(receiver->LocalEndpoint());
+    auto rx = co_await receiver->CreateChannel(sender->LocalEndpoint());
+
+    std::vector<Packet> batch;
+    for (uint8_t i = 0; i < 4; ++i) {
+      Packet pkt(16, 0);
+      std::fill(pkt.Data().begin(), pkt.Data().end(), static_cast<uint8_t>(0x30 + i));
+      batch.push_back(std::move(pkt));
+    }
+
+    Cancel cancel;
+    std::size_t written = 0;
+    EXPECT_FALSE(co_await tx->WriteBatch(batch, written, cancel));
+    EXPECT_EQ(written, 4U);
+
+    for (uint8_t i = 0; i < 4; ++i) {
+      Packet got;
+      EXPECT_FALSE(co_await rx->Read(got, cancel));
+      EXPECT_EQ(got.DataSize(), 16U);
+      EXPECT_EQ(got.Data()[0], static_cast<uint8_t>(0x30 + i));
+    }
+
+    EXPECT_FALSE(co_await sender->Stop());
+    EXPECT_FALSE(co_await receiver->Stop());
+    passed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(passed);
+}
