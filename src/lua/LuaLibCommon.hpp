@@ -110,6 +110,10 @@ public:
 class PipelineGraph;
 class PipelineNodeBase;
 template <typename Msg> class PipelineSink;
+class GraphWorkerNode;
+class FecSession;
+class FecEncodeNode;
+class FecDecodeNode;
 class EndpointNode;
 template <typename Msg> class FanInNode;
 template <typename Msg> class FanOutNode;
@@ -127,6 +131,9 @@ using LuaEndpointNode = LuaSafeUserData<"Hole.endpoint-node", std::shared_ptr<En
 using LuaPipelineNode = LuaSafeUserData<"Hole.pipeline-node", std::shared_ptr<PipelineSink<Packet>>>;
 using LuaFanInNode = LuaSafeUserData<"Hole.fan-in", std::shared_ptr<FanInNode<Packet>>>;
 using LuaFanOutNode = LuaSafeUserData<"Hole.fan-out", std::shared_ptr<FanOutNode<Packet>>>;
+using LuaFecSession = LuaSafeUserData<"Hole.fec-session", std::shared_ptr<FecSession>>;
+using LuaFecEncodeNode = LuaSafeUserData<"Hole.fec-encode-node", std::shared_ptr<FecEncodeNode>>;
+using LuaFecDecodeNode = LuaSafeUserData<"Hole.fec-decode-node", std::shared_ptr<FecDecodeNode>>;
 using LuaEndpoint = LuaSafeUserData<"Hole.endpoint", std::shared_ptr<Endpoint>>;
 using LuaTun = LuaSafeUserData<"Hole.tun", std::shared_ptr<Tun>>;
 using LuaFilter = LuaSafeUserData<"Hole.filter", std::shared_ptr<Filter>>;
@@ -194,8 +201,10 @@ inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {
 
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint>;
 auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<Packet>>;
+auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode>;
 void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot);
 
+void RegisterFec(lua_State* L, LuaInterface& interface);
 void RegisterFilter(lua_State* L, LuaInterface& interface);
 void RegisterPipelineGraph(lua_State* L, LuaInterface& interface);
 void RegisterEndpoint(lua_State* L, LuaInterface& interface);

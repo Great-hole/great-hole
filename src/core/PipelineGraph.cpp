@@ -547,6 +547,10 @@ auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
           queue.push_back(std::move(targetBase));
         }
       }
+    } else if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
+      if (visited.insert(pipeNode).second) {
+        queue.push_back(std::move(pipeNode));
+      }
     }
   }
 

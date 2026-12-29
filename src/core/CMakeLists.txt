@@ -17,6 +17,7 @@ foreach(suffix "" "-asan")
     BackoffTimer.cpp
     Endpoint.cpp
     EndpointNode.cpp
+    FecNodes.cpp
     Filter.cpp
     EndpointUdp.cpp
     EndpointUdpMux.cpp
