@@ -10,11 +10,15 @@ Endpoints abstract data sources and sinks. They represent network interfaces, so
 - **`EndpointTunSplitIp`**: Routes traffic between a virtual TUN device and multiple channels based on destination IP address routing rules.
 - **`EndpointUdp`**: Standard UDP socket endpoint.
 - **`EndpointUdpMux`**: A static multiplexed UDP endpoint supporting multiple virtual channels over a single UDP socket.
+- **`EndpointTcpPool`** (`EndpointTcpPool.hpp`): Multi-connection framed TCP pool endpoint (`TcpPool` / `TcpPool::Channel`) with zero-dependency PSK HMAC-SHA256 + 512-slot replay-protected handshake, tarpit defense, 5-tuple flow pinning, 512-packet non-IP burst striping, super-record coalescing, 3-tier AQM tail-drop, and staggered `kGoAway` rotation.
+- **`EndpointFakeTcp`** (`EndpointFakeTcp.hpp`, `IPv4TcpPacket.hpp`): Cross-platform user-space stateful TCP packet engine (`FakeTcp` / `FakeTcp::Channel`) composed over any L3 carrier `Endpoint` (e.g. `Tun`, `WinDivert`, or virtual wire), eliminating TCP-over-TCP head-of-line blocking via segment-aligned framing with 0-RTT out-of-order direct delivery, RFC 2018 SACK selective hole-patching, TLP/RTO recovery, and RTT-inflation token-bucket pacing.
+- **`ChaCha20Poly1305` & `FilterChaCha20Poly1305`** (`ChaCha20Poly1305.hpp`, `FilterChaCha20Poly1305.hpp`): Zero-OpenSSL pure C++23 RFC 8439 ChaCha20-Poly1305 AEAD & RFC 5869 HKDF-SHA256 primitives providing both a packet-self-contained `PipelineGraph` `Filter` (with 12-byte epoch+counter nonces and per-epoch 64-packet anti-replay windows) and optional frame-level AEAD + header/length obfuscation inside `TcpPool` and `FakeTcp`.
 - **`EndpointUdpDynMux`**: A dynamic multiplexed UDP endpoint that negotiates channels and parameters dynamically.
 
 ### 2. Filters (`Filter.hpp`)
 Filters process packet payloads as they flow through pipelines.
 - **`FilterXor`**: Simple byte-wise XOR obfuscation filter.
+- **`FilterLossSimulator`** (`LossSimulator.hpp`): Deterministic/seeded packet-loss simulator supporting 7 loss models (`Disabled`, `Bernoulli`, `Gilbert`, `GilbertElliott`, `Sinusoidal`, `Step`, `CongestionWave`) with optional FEC control-frame bypass.
 
 ### 3. Directed Graph Pipeline (`PipelineGraph.hpp`, `PipelineConstraint.hpp`)
 - **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for point-to-point and multi-input / multi-output topologies with build-time constraint negotiation:
@@ -30,6 +34,14 @@ A header-only declarative framework for validating, building, and parsing binary
 - **`PacketField`**: Concepts for numeric types, enums, raw arrays, and aliases.
 - **`PacketComponentContainer`**: Containers mapping fields to layout offsets and chaining next components.
 - **`PacketComponentEnumMap`**: Maps dynamic packet structures based on a leading enum indicator.
+
+### 5. Forward Error Correction Codec (`RS256.hpp`, `FecProtocol.hpp`, `AdaptiveOverhead.hpp`, `FecCodec.hpp`, `RsCodec.hpp`)
+Cross-platform C++23 systematic Reed-Solomon packet erasure recovery and adaptive redundancy control:
+- **`RS256`**: GF(256) (`0x11D`) Cauchy systematic Reed-Solomon encoder/decoder (strictly MDS for all `srcCount + repairCount <= 256`).
+- **`FecProtocol`**: Versioned (`kFecProtocolVersion = 1`) big-endian wire framing built on `PacketBuilder.hpp` (`kSource`, `kRepair`, `kSmall`, `kPing`, `kFeedback`).
+- **`AdaptiveOverhead`**: 8 pluggable redundancy controllers (`Static`, `EwmaStatic`, `EwmaDynamic`, `Pi`, `Mimd`, `Quantile`, `BurstAware`, `Gradient`) plus `ComputeFiniteBlockRepairs` exact Binomial-tail and Markov burst-variance (`B <= 2.5`) repair sizing.
+- **`FecEncodeNode` & `FecDecodeNode`** (`FecNodes.hpp`): First-class `PipelineNode` + `GraphWorkerNode` nodes integrating stateful FEC encoding, timer-driven batch flushes, paced repairs, `PING`/`FEEDBACK` probes, and reorder holdback directly into `PipelineGraph`.
+- **`FecSession` & `RsCodec`**: Lock-free shared session telemetry (`FecMetricsSnapshot`, RTT EWMA, raw wire loss/burst feedback) and stateful Cauchy RS encoder/decoder supporting 1..8 lane block interleaving, bounded `ReorderHoldMs`, 512-packet small-frame dedup, `LossDeadband`, and unilateral peer-restart sequence resync.
 
 ---
 

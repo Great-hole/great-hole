@@ -14,16 +14,28 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.tun_split_ip(name)` -> `TunSplitIp` (`:start()`, `:stop()`, `:create_channel(ips)`, `:remove_channel(ch)`)
 - `hole.udp([port])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
 - `hole.udp_mux_server([port])` -> `UdpMux` (`:start()`, `:stop()`, `:create_channel(id [, endpoint | host, port])`)
+- `hole.tcp_pool([port [, opts]] | [opts])` -> `TcpPool` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
+- `hole.fake_tcp([carrier_ep,] [opts])` -> `FakeTcp` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
 - `hole.udp_dyn_mux([port])` -> `UdpDynMux` (`:start()`, `:stop()`, `:create_channel(psk16 [, endpoint | host, port])`, `:remove_channel(ch)`, `:set_channel_notification(notif)`)
 
 ### Filters
 - `hole.filter_xor(key)` -> `Filter` (XOR key must be at least 32 bytes).
+- `hole.filter_loss(opts)` -> `Filter` (`FilterLossSimulator`, `opts`: `{ pattern = 0..6 | string, rate = float, rate2 = float, burst = int, seed = int, drop_control_frames = bool }`).
+
+### Telemetry & Bounded CSV Stats Logger
+- `hole.stats_logger([opts])` (alias `hole.fec_stats([opts])`) -> `TunnelStatsLogger` (usable both standalone via `:start()`/`:stop()` and as a `GraphWorkerNode` via `graph:attach_worker(stats)` or `graph:connect_fec(..., { stats = stats })`)
+  - `opts`: `{ enabled = true, interval_ms = 60000, sys_interval_ms = 10000, csv = true, csv_dir = "/var/log/great-hole/stats", prefix = "tunnel-stats", sys_interface = "", keep_days = 7, max_file_mb = 8, max_total_mb = 64, min_free_mb = 256, event_log = true, ring_entries = 3600 }`
+  - `stats:watch(target)` (`FecSession` | `FecEncodeNode` | `FecDecodeNode` | `EndpointNode` | `Endpoint` | `TcpPool` | `FakeTcp` | `VpnServer`)
+  - `stats:sample_now()` / `stats:flush()` / `stats:snapshot()` (alias `stats:stats()`)
 
 ### VPN Server
-- `hole.vpn_server(tun_split, udp_dyn_mux [, filter])` -> `VpnServer`
+- `hole.vpn_server(tun_split, transport [, filters [, fec [, stats_logger]]])` -> `VpnServer`
+  - `transport`: `UdpDynMux`, `TcpPool`, or `FakeTcp`
+  - `filters` (optional): `{ filter1, filter2, ... }` or `nil` (e.g. `hole.filter_chacha20_poly1305(key32)`)
+  - `fec` (optional): `FecSession` userdata or FEC configuration table (`{ overhead = 0.25, algo = "ewma_dynamic", ... }`)
   - `vpn:start()` / `vpn:stop()`
-  - `vpn:register_peer(psk16, { ip1, ip2, ... })`
-  - `vpn:unregister_peer(psk16)`
+  - `vpn:register_peer(psk, { ip1, ip2, ... })` (`psk`: 16..64 bytes)
+  - `vpn:unregister_peer(psk)` (`psk`: 16..64 bytes)
   - `vpn:as_udp_dyn_mux_channel_notification()`
   - `vpn:snapshot()` -> `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } } | nil`
 
@@ -69,6 +81,12 @@ Broadcast / Tee `1 -> N` node (`isolate_secondary_errors` defaults to `true`).
 - `fan_out:remove_target(port_id)`
 - `fan_out:name()` -> `string`
 
+#### `hole.fec_session([opts])` / `hole.fec_encode_node(...)` / `hole.fec_decode_node(...)`
+Stateful Cauchy GF(256) RS Forward Error Correction session and `PipelineGraph` nodes:
+- `hole.fec_session([opts])` -> `FecSession` (`session:stats()` returns structured encoder/decoder/RTT/loss counters; `opts` configures `timeout_ms`, `overhead`, `max_overhead`, `algo`, `interleave_depth`, `reorder_hold_ms`, `loss_deadband`, `mtu`, `max_batch`, `ping_interval_ms`, etc.).
+- `hole.fec_encode_node(name, session [, output_node])` -> `FecEncodeNode` (`:set_output(node)`, `:stats()`, `:name()`).
+- `hole.fec_decode_node(name, session [, output_node])` -> `FecDecodeNode` (`:set_output(node)`, `:stats()`, `:name()`).
+
 ### 2. High-Level Helpers (`init.lua`)
 
 #### `hole.chain(filter, target [, opts])` -> `PipelineNode`
@@ -77,6 +95,9 @@ Wraps `target` with `hole.filter_node` if `filter` is non-nil; otherwise returns
 #### `graph:connect(a, b [, opts])` -> `{ a = EndpointNode, b = EndpointNode, detach = function() }`
 Creates a bidirectional link between two endpoints (or existing `EndpointNode`s). When `opts.filter` is provided, it is applied on both `a -> b` and `b -> a`.
 - `opts`: `{ filter = Filter, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
+
+#### `graph:connect_fec(inner, outer, session_or_opts [, opts])` -> `{ inner, outer, encode, decode, session, stats = fn, detach = fn }`
+Wires a bidirectional FEC-protected link (`inner -> fec_encode -> [filters] -> outer` and `outer -> [reverse filters] -> fec_decode -> inner`) and attaches all endpoint and FEC timer workers atomically with rollback on error.
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`
 Attaches a unidirectional path `src -> [filter] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.

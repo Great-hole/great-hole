@@ -217,3 +217,26 @@ Sessions are represented by `VpnClientSession`, which manages its state via an e
 
 - **`ExtractUdpPayload(std::span<const uint8_t>)`**: Parses non-fragmented IPv4 (checking `IHL`, `TotalLength`, and `MF`/fragment offset bits) and IPv6 (walking standard non-fragment extension headers `HopByHop`, `IPv6Route`, `IPv6Opts`) UDP packets into `UdpPacketMeta` (`SrcAddress`, `DstAddress`, `SrcPort`, `DstPort`) and raw `Payload` bytes.
 - **`BuildUdpReplyPacket(const UdpPacketMeta&, std::span<const uint8_t>)`**: Builds a `Packet` with swapped source/destination addresses and ports, `TTL`/`HopLimit = 64`, pure-C++ RFC 1071 IPv4 header checksum, and IPv4/IPv6 UDP pseudo-header checksum (encoding `0x0000` as `0xFFFF` per RFC 768/8200), enforcing `Packet::kCapacity`.
+
+---
+
+## Unified `MuxTransport` & Per-Session RS(256) FEC Integration
+
+- **`MuxTransport` (`MuxTransport.hpp/.cpp`)**:
+  - Decouples `VpnClient`, `RoutingMode`, and `VpnServer` from `UdpDynMux` so sessions run unchanged over `UdpDynMuxMuxTransport`, `TcpPoolMuxTransport` (multi-connection framed TCP pool with optional frame-level `ChaCha20-Poly1305`), or `FakeTcpMuxTransport` (user-space stateful TCP over any L3 carrier `Endpoint` such as Linux `Tun` or Windows `WinDivertFakeTcpCarrier`).
+  - `TcpPool` and `FakeTcp` channels emit asynchronous `OnChannelEstablished` / `OnChannelClosed` notifications from each channel's worker fiber as ready connection count transitions between `0` and `>= 1`, preserving `VpnClientSession`'s state-machine ordering invariants (`CreateMuxChannel` returns before `OnChannelEstablished`, and `RemoveMuxChannel` completes `OnChannelClosed` before returning).
+  - `ShouldBypassConnection(const ConnectionTracker::ConnectionKey&)` prevents tunnel self-capture loops in `VpnClient::Resolve(...)` across both UDP (`LocalPort`) and TCP/FakeTcp (listener port, active `ConnSlot` local ephemeral ports, and resolved remote peer `(RemoteAddress, RemotePort)` endpoints).
+- **Per-Session RS(256) FEC (`FecEncodeNode` / `FecDecodeNode`)**:
+  - When `std::optional<FecConfig>` is configured on `VpnServer` or `VpnClient` (`TunnelOptions::Fec` / `RoutingMode::CreateFecConfig()`), each established session allocates a shared `FecSession` pairing `FecEncodeNode` (`inner -> FecEncodeNode -> [FilterNode fwd] -> TransportSink`) and `FecDecodeNode` (`TransportNode -> [FilterNode rev] -> FecDecodeNode -> inner`), attaching both `GraphWorkerNode`s to `PipelineGraph` on session establishment and detaching them cleanly on session close.
+
+---
+
+## Bounded Async C++ Telemetry & CSV Logger (`TunnelStatsLogger`)
+
+- **Zero Data-Plane Blocking**: `TunnelStatsLogger` (`TunnelStatsLogger.hpp/.cpp`, implementing both `ServiceBase` and `GraphWorkerNode`) harvests lock-free / in-memory snapshots from registered `FecSession`, `EndpointNode`, `TcpPool`, `FakeTcp`, `MuxTransport`, and OS interface/process counters, updates a fixed-capacity in-memory circular buffer, and enqueues rows non-blockingly (`AsyncQueueCapacity = 256`) to a dedicated background C++ writer thread (`_WriterThread`) that performs all filesystem rotation, quota scans, and row-level `fflush()`.
+- **4-Layer Disk-Full Protection**:
+  1. **True Runtime Midnight + Size Rotation**: Automatically rotates on UTC date rollover (`<prefix>-<YYYYMMDD>.csv`) and whenever the active file reaches `MaxFileBytes` (`<prefix>-<YYYYMMDD>.<seq>.csv`, default `8 MiB`).
+  2. **Hard Directory Byte Quota (`MaxTotalBytes`, default `64 MiB`)**: Evicts oldest `<prefix>-*.csv` chunks before opening/rotating and periodically during writes so total CSV disk usage is bounded by a strict mathematical ceiling without touching unrelated files.
+  3. **Retention Pruning (`KeepDays`, default `7`)**: Deletes inactive `<prefix>-*.csv` files older than `KeepDays`.
+  4. **Free-Disk-Space Circuit Breaker (`MinFreeDiskBytes`, default `256 MiB`)**: Checks `std::filesystem::space()` before writing; pauses disk I/O with rate-limited (10-minute cooldown) warnings if free disk drops below threshold and auto-resumes when space recovers.
+- **Monotonic Reconnect Accounting & Multi-Worker Isolation**: Folds counters from expired `std::weak_ptr` session handles into retired accumulators so CSV totals never regress across session reconnects, and automatically suffixes `-w<worker_id>` when `WorkerCount > 1`.

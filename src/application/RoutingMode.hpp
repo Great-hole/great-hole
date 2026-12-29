@@ -12,8 +12,10 @@
 #include "Endpoint.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
+#include "FecConfig.hpp"
 #include "Filter.hpp"
 #include "FilterXor.hpp"
+#include "MuxTransport.hpp"
 
 namespace gh {
 
@@ -41,13 +43,21 @@ public:
     return std::make_shared<UdpDynMux>(std::move(executor));
   }
 
+  virtual auto CreateMuxTransport(boost::asio::any_io_executor executor) -> std::shared_ptr<MuxTransport> {
+    auto udp = CreateUdpDynMux(std::move(executor));
+    if (!udp) {
+      return nullptr;
+    }
+    return std::make_shared<UdpDynMuxMuxTransport>(std::move(udp));
+  }
+
   virtual auto CreateFilter(std::vector<char> encryptionKey) -> std::shared_ptr<Filter> {
     return std::make_shared<FilterXor>(std::move(encryptionKey));
   }
 
-  [[nodiscard]] virtual auto GetLocalEndpoints() const -> std::vector<std::shared_ptr<DnsPacketEndpoint>> {
-    return {};
-  }
+  virtual auto CreateFecConfig() -> std::optional<FecConfig> { return std::nullopt; }
+
+  [[nodiscard]] virtual auto GetLocalEndpoints() const -> std::vector<std::shared_ptr<DnsPacketEndpoint>> { return {}; }
 
   virtual auto SelectOutput(const ConnectionTracker::ConnectionKey& key)
       -> std::optional<ConnectionTracker::Selector::Action> = 0;
