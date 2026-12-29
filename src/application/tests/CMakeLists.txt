@@ -24,6 +24,12 @@ target_compile_options(vpn_udp_packet_codec_test PRIVATE -fsanitize=address)
 target_link_options(vpn_udp_packet_codec_test PRIVATE -fsanitize=address)
 gtest_discover_tests(vpn_udp_packet_codec_test)
 
+add_executable(vpn_mux_transport_test TestMuxTransportAndFec.cpp)
+target_link_libraries(vpn_mux_transport_test PRIVATE great-hole-application-asan great-hole-core-asan GTest::gtest_main)
+target_compile_options(vpn_mux_transport_test PRIVATE -fsanitize=address)
+target_link_options(vpn_mux_transport_test PRIVATE -fsanitize=address)
+gtest_discover_tests(vpn_mux_transport_test)
+
 if(NOT WIN32)
 add_executable(vpn_server_test TestVpnServer.cpp)
 target_link_libraries(vpn_server_test PRIVATE great-hole-application-asan great-hole-core-asan GTest::gtest_main)

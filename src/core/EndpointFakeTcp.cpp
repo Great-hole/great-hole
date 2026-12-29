@@ -272,14 +272,43 @@ void FakeTcp::RegisterConn(uint64_t key, const std::shared_ptr<ConnState>& conn)
 void FakeTcp::UnregisterConn(uint64_t key, const ConnState* expected) {
   auto iter = _ConnMap.find(key);
   if (iter != _ConnMap.end() && (expected == nullptr || iter->second.get() == expected)) {
+    std::shared_ptr<Channel> ownerCh;
     if (iter->second) {
       std::erase(_PendingAckConns, iter->second.get());
+      ownerCh = iter->second->OwnerChannel.lock();
       if (iter->second->Phase == TcpPhase::kTarpit && _ActiveTarpits > 0U) {
         --_ActiveTarpits;
       }
     }
     _ConnMap.erase(iter);
+    if (ownerCh) {
+      ownerCh->NotifyReadyStateChanged();
+    }
   }
+}
+
+auto FakeTcp::MatchesOuterTcpFlow(const boost::asio::ip::address& remoteAddr, uint16_t localPort,
+                                  uint16_t remotePort) const noexcept -> bool {
+  if (_Cfg.LocalPort > 0U && _Cfg.LocalPort == localPort) {
+    return true;
+  }
+  uint32_t remoteIpU32 = 0;
+  if (remoteAddr.is_v4()) {
+    remoteIpU32 = remoteAddr.to_v4().to_uint();
+  } else if (remoteAddr.is_v6() && remoteAddr.to_v6().is_v4_mapped()) {
+    remoteIpU32 = boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, remoteAddr.to_v6()).to_uint();
+  }
+  if (remoteIpU32 == 0U) {
+    return false;
+  }
+  for (const auto& channel : _Channels) {
+    if (channel && channel->_CachedPeer.has_value() && channel->_CachedPeer->first == remoteIpU32 &&
+        channel->_CachedPeer->second == remotePort) {
+      return true;
+    }
+  }
+  const uint64_t key = MakeFlowKey(remoteIpU32, remotePort, localPort);
+  return _ConnMap.contains(key);
 }
 
 auto FakeTcp::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> { co_return ErrorCode{}; }
@@ -331,19 +360,21 @@ auto FakeTcp::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
-auto FakeTcp::CreateChannel(std::vector<uint8_t> psk, FakeTcpChannelConfig chCfg)
+auto FakeTcp::CreateChannel(std::vector<uint8_t> psk, FakeTcpChannelConfig chCfg,
+                            UdpDynMux::ChannelNotificationTarget* target)
     -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
-  co_return co_await CreateChannel(std::move(psk), nullptr, chCfg);
+  co_return co_await CreateChannel(std::move(psk), nullptr, chCfg, target);
 }
 
 auto FakeTcp::CreateChannel(std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-                            FakeTcpChannelConfig chCfg) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
+                            FakeTcpChannelConfig chCfg, UdpDynMux::ChannelNotificationTarget* target)
+    -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
   if (psk.size() < kMinTransportPskSize) {
     throw std::invalid_argument("FakeTcp::CreateChannel: PSK must be at least 16 bytes");
   }
-  auto reply = co_await RunInService([this, psk = std::move(psk), resolver = std::move(resolver),
-                                      chCfg]() mutable -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
-    auto channel = std::make_shared<Channel>(*this, std::move(psk), std::move(resolver), chCfg);
+  auto reply = co_await RunInService([this, psk = std::move(psk), resolver = std::move(resolver), chCfg,
+                                      target]() mutable -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
+    auto channel = std::make_shared<Channel>(*this, std::move(psk), std::move(resolver), chCfg, target);
     const ErrorCode err = co_await channel->Start();
     if (err) {
       throw std::system_error(err, "FakeTcp::Channel start failed");
@@ -355,6 +386,19 @@ auto FakeTcp::CreateChannel(std::vector<uint8_t> psk, std::shared_ptr<ResolverEn
     throw std::system_error(Error(AppErrorCategory::kOperationAborted), "FakeTcp stopped during CreateChannel");
   }
   co_return reply.value();
+}
+
+auto FakeTcp::RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void> {
+  if (!channel) {
+    co_return;
+  }
+  (void)co_await RunInService([this, ch = std::move(channel)]() -> Omni::Fiber::Coroutine<void> {
+    const auto removed = std::erase(_Channels, ch);
+    if (removed > 0U &&
+        (ch->GetState() == ServiceBase::State::kRunning || ch->GetState() == ServiceBase::State::kStarting)) {
+      co_await ch->Stop();
+    }
+  });
 }
 
 void FakeTcp::InjectVirtualWirePacket(std::span<const uint8_t> rawIpv4Pkt) {
@@ -816,6 +860,9 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
 
       if (conn->IsServer && conn->AuthDone && !conn->DataTxReady && SeqGe(conn->SndUna, conn->TxDataBaseSeq32)) {
         conn->DataTxReady = true;
+        if (auto ch = conn->OwnerChannel.lock()) {
+          ch->NotifyReadyStateChanged();
+        }
       }
     }
 
@@ -1090,6 +1137,7 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
     conn->RxContigRel64 = 0;
     conn->AuthDone = true;
     conn->DataTxReady = true;
+    channel->NotifyReadyStateChanged();
 
     conn->AckImmediate = true;
     channel->DrainChannelTx(nowMs);
@@ -1107,6 +1155,7 @@ void FakeTcp::ProcessConnSegment(const std::shared_ptr<ConnState>& conn, const F
     }
     if (conn->IsServer && !conn->DataTxReady && SeqGe(pkt.Seq, conn->RxDataBaseSeq32)) {
       conn->DataTxReady = true;
+      channel->NotifyReadyStateChanged();
     }
 
     uint32_t segSeq = pkt.Seq;
@@ -1471,11 +1520,18 @@ auto FakeTcp::TickLoop() -> Omni::Fiber::Coroutine<void> {
 // ==================== FakeTcp::Channel ====================
 
 FakeTcp::Channel::Channel(FakeTcp& parent, std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-                          FakeTcpChannelConfig cfg)
-    : _Parent(parent), _Psk(std::move(psk)), _PeerResolver(std::move(resolver)), _Cfg(cfg),
+                          FakeTcpChannelConfig cfg, UdpDynMux::ChannelNotificationTarget* target)
+    : _Parent(parent), _Psk(std::move(psk)), _PeerResolver(std::move(resolver)), _Cfg(cfg), _Target(target),
       _CurRateMbps(std::max(cfg.MinTxMbps, cfg.MaxTxMbps)), _LastTokenNs(TcpPoolProto::MonoNanos()),
       _PacingTimer(parent._Executor) {
   _Cfg.Conns = std::clamp<std::size_t>(_Cfg.Conns, 1U, 8U);
+}
+
+void FakeTcp::Channel::NotifyReadyStateChanged() {
+  if (_StateWaiter) {
+    auto waiter = std::exchange(_StateWaiter, nullptr);
+    waiter->Fire();
+  }
 }
 
 FakeTcp::Channel::~Channel() = default;
@@ -1497,7 +1553,35 @@ auto FakeTcp::Channel::DoWork() -> Omni::Fiber::Coroutine<void> {
     }
   }
 
-  co_await _Service.value()._Stop.GetFiberCancelEvent();
+  bool notifiedEstablished = false;
+  while (!_Service.value()._Stop.IsTriggered()) {
+    if (_Target != nullptr) {
+      const bool readyNow = (GetStatsSnapshot().ReadyConns > 0U);
+      if (readyNow && !notifiedEstablished) {
+        notifiedEstablished = true;
+        co_await _Parent._Notification.get().OnChannelEstablished(*_Target);
+        continue;
+      }
+      if (!readyNow && notifiedEstablished) {
+        notifiedEstablished = false;
+        co_await _Parent._Notification.get().OnChannelClosed(*_Target);
+        continue;
+      }
+    }
+
+    auto waiter = std::make_shared<Omni::Fiber::Event<void>>();
+    _StateWaiter = waiter;
+    if (_Target != nullptr && ((GetStatsSnapshot().ReadyConns > 0U) != notifiedEstablished)) {
+      _StateWaiter.reset();
+      continue;
+    }
+    (void)co_await Omni::Fiber::Select(
+        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), []() -> void {}),
+        Omni::Fiber::SelectPair(*waiter, []() -> void {}));
+    if (_StateWaiter == waiter) {
+      _StateWaiter.reset();
+    }
+  }
 
   _PacingTimer.cancel();
   _PacingArmed = false;
@@ -1511,6 +1595,11 @@ auto FakeTcp::Channel::DoWork() -> Omni::Fiber::Coroutine<void> {
   if (_RxWaiter) {
     auto waiter = std::exchange(_RxWaiter, nullptr);
     waiter->Fire();
+  }
+
+  if (_Target != nullptr && notifiedEstablished) {
+    notifiedEstablished = false;
+    co_await _Parent._Notification.get().OnChannelClosed(*_Target);
   }
 
   co_await fiber.WaitAll();
@@ -2038,8 +2127,12 @@ void FakeTcp::Channel::DeliverInnerRx(Packet&& pkt, bool wasOoo) {
 
 auto FakeTcp::Channel::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
   while (_RxQueue.empty()) {
-    if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+    if (cancel.IsTriggered()) {
       co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    if (!_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+      packet._Length = 0;
+      co_return Error(AppErrorCategory::kEndOfStream);
     }
     auto waiter = std::make_shared<Omni::Fiber::Event<void>>();
     _RxWaiter = waiter;

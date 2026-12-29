@@ -348,6 +348,8 @@ auto FilterLossNew(lua_State* lua) -> int {
 
 } // namespace
 
+auto ParseLuaFecConfig(lua_State* L, int index) -> FecConfig { return ParseFecConfigTable(L, index); }
+
 void RegisterFec(lua_State* lua, LuaInterface& interface) {
   lua_pushcfunction(lua, SafeCall<FecSessionNew>);
   lua_setfield(lua, -2, "fec_session");
