@@ -92,6 +92,12 @@ graph LR
 - **Flow Pinning & 512-Packet Non-IP Striping (`MultiConnScheduler.hpp`)**: `ClassifyTunnelPacket` validates exact IPv4 `TotalLength` and IPv6 `PayloadLength` so inner TCP (`proto == 6`) pins strictly to a single pool connection (zero intra-flow TCP reordering), inner UDP spills over above `UdpSpillover`, and non-IP/FEC frames rotate across active connections in 512-packet bursts (`NonIpBurstStriper`).
 - **Double-Buffered Single-Writer Coalescing & AQM (`EndpointTcpPool.cpp`)**: Packets coalesce up to 12 KB into `kDataBatch` super-records with double-buffered `TxPending` / `TxInflight` single-writer draining (`::send(..., MSG_DONTWAIT)` fast-path on Linux + Asio `async_write_some` fallback across all platforms), 3-tier AQM tail-drop (`PrioMaxUnsent`, `TcpMaxUnsent`, `UdpMaxUnsent`), `SIOCOUTQNSD` / RTT-spike stall avoidance, and staggered `kGoAway` connection rotation.
 
+### 2.3 Cross-Platform Carrier-Composed `FakeTcp` Engine (`EndpointFakeTcp`, `IPv4TcpPacket`)
+
+- **Cross-Platform Carrier `Endpoint` Composition (`EndpointFakeTcp.hpp`)**: Rather than coupling the TCP state machine to Linux `/dev/net/tun` file descriptors, `FakeTcp` composes cleanly over any L3 carrier `std::shared_ptr<Endpoint>` (`CarrierReadLoop` / `CarrierWriteLoop` with `PipelineUsageCounter` guards) or virtual-wire callbacks, compiling identically across Linux, Windows, and Android.
+- **Declarative `IPv4TcpPacket` & Stateful 3-Way Handshake (`IPv4TcpPacket.hpp`)**: Builds and parses fixed 20-byte IPv4 (`DF=1`) and TCP headers via `PacketBuilder.hpp` with endian-neutral RFC 1071 checksums, realistic Linux `SYN` options (`MSS=1460`, `SACK_PERM`, `TS`, `WSCALE=10` for a 16 MB window), RFC 5961 sequence-validated `RST` handling, and mutual PSK `HmacSha256` authentication with 512-slot `ReplayWindow` and silent probe tarpitting.
+- **0-RTT Out-of-Order Direct Delivery & RFC 2018 SACK Hole-Patching (`EndpointFakeTcp.cpp`)**: Each TCP segment carries self-contained `[innerLen:2][frameType:1][payload]` frames. Out-of-order segments are validated, deduplicated against sorted disjoint `OooRanges`, and delivered immediately to `_RxQueue` (`OooDirectDeliveries`) without waiting for missing sequence holes, while emitting immediate `ACK + SACK` blocks (newest block first per RFC 2018) that trigger targeted single-segment `HolePatchRetransmits` alongside TLP/RTO tail recovery and RTT-inflation token-bucket pacing.
+
 ---
 
 ## 3. Dynamic UDP Multiplexing (`EndpointUdpDynMux`)

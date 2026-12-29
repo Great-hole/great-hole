@@ -19,6 +19,7 @@ foreach(suffix "" "-asan")
     EndpointNode.cpp
     FecNodes.cpp
     Filter.cpp
+    EndpointFakeTcp.cpp
     EndpointTcpPool.cpp
     EndpointUdp.cpp
     MultiConnScheduler.cpp
