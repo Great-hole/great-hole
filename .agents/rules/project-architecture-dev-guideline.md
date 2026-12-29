@@ -55,6 +55,9 @@ Documentation in this project is split into two categories based on target audie
 - **src/base**:
   - [src/base/README.md](../../src/base/README.md) - ServiceBase subclassing interface and thread-safety details.
   - [src/base/DESIGN.md](../../src/base/DESIGN.md) - Internal design details and ServiceContextPtr race protection.
+- **src/pipeline**:
+  - [src/pipeline/README.md](../../src/pipeline/README.md) - Public APIs for the generic, endpoint-agnostic DAG pipeline engine (`PipelineGraph`, `PipelineNodeBase`, `PipelineSink`, `ConstraintBox`, `FanInNode`, `FanOutNode`).
+  - [src/pipeline/DESIGN.md](../../src/pipeline/DESIGN.md) - Internal design specs for dependency isolation, control-fiber structured concurrency, constraint negotiation, and snapshot derivation.
 - **src/core**:
   - [src/core/README.md](../../src/core/README.md) - Public APIs and abstractions for the core network modules including Endpoints, Pipelines, Filters, and PacketBuilder.
   - [src/core/DESIGN.md](../../src/core/DESIGN.md) - Internal architectures, dynamic multiplexing protocol, state machines, and implementation details.

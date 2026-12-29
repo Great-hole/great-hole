@@ -15,6 +15,7 @@
 #include "ErrorCode.hpp"
 #include "Mutex.hpp"
 #include "Packet.hpp"
+#include "PacketConstraint.hpp"
 #include "PipelineConstraint.hpp"
 #include "PipelineNode.hpp"
 #include "Select.hpp"

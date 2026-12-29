@@ -21,7 +21,6 @@ foreach(suffix "" "-asan")
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
     PacketOperatorNode.cpp
-    PipelineGraph.cpp
     UtilConsole.cpp
   )
 
@@ -51,6 +50,7 @@ foreach(suffix "" "-asan")
     Boost::thread
     omni-fiber${suffix}
     omni-resolver${suffix}
+    great-hole-pipeline${suffix}
     great-hole-interface${suffix}
   )
 

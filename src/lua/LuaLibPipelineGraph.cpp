@@ -12,6 +12,7 @@
 #include "EndpointNode.hpp"
 #include "ErrorCode.hpp"
 #include "Filter.hpp"
+#include "FilterNode.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "PipelineRoutingNodes.hpp"
@@ -106,8 +107,11 @@ void GraphAttach(lua_State* L) {
 
   interface.Schedule([graph, epNode, target = std::move(target)](this auto self, lua_State* /*L*/,
                                                                  int /*nres*/) -> Omni::Fiber::Coroutine<int> {
-    ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
+    auto prevTarget = epNode->GetReadTarget();
+    epNode->SetReadTarget(target);
+    ErrorCode err = co_await graph->AttachWorker(epNode);
     if (err) {
+      epNode->SetReadTarget(std::move(prevTarget));
       throw std::system_error(err, "graph attach error");
     }
     co_return 0;
@@ -120,7 +124,7 @@ void GraphDetach(lua_State* L) {
   auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
 
   interface.Schedule([graph, epNode](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
-    ErrorCode err = co_await graph->DetachEndpoint(epNode);
+    ErrorCode err = co_await graph->DetachWorker(epNode);
     if (err) {
       throw std::system_error(err, "graph detach error");
     }
@@ -136,7 +140,7 @@ void GraphReplaceEndpoint(lua_State* L) {
 
   interface.Schedule([graph, epNode, newEp = std::move(newEp)](this auto self, lua_State* /*L*/,
                                                                int /*nres*/) -> Omni::Fiber::Coroutine<int> {
-    ErrorCode err = co_await graph->ReplaceEndpoint(epNode, newEp);
+    ErrorCode err = co_await graph->RestartWorker(epNode, [epNode, newEp]() { epNode->SwapEndpoint(newEp); });
     if (err) {
       throw std::system_error(err, "graph replace_endpoint error");
     }

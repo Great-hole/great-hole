@@ -16,6 +16,30 @@ EndpointNode::EndpointNode(std::shared_ptr<Endpoint> endpoint, std::string name,
                          : std::move(name)),
       _AvailableReadHeadroom(availableReadHeadroom) {}
 
+auto EndpointNode::GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> {
+  if (auto edge = MakePipelineEdge(_ReadTarget); edge.has_value()) {
+    return {std::move(*edge)};
+  }
+  return {};
+}
+
+auto EndpointNode::TranslateForwardConstraint(const std::optional<ConstraintBox>& /*input*/,
+                                              const PipelineEdgeInfo& /*outEdge*/) const
+    -> std::expected<ConstraintBox, ErrorCode> {
+  return ConstraintBox::Make<Packet>(PacketConstraint{
+      .RequiredHeadroom = 0,
+      .AvailableHeadroom = _AvailableReadHeadroom,
+  });
+}
+
+auto EndpointNode::OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge*/, const ConstraintBox& constraint)
+    -> ErrorCode {
+  if (const auto* pktConstraint = constraint.TryGet<Packet>(); pktConstraint != nullptr) {
+    BumpReadHeadroom(pktConstraint->RequiredHeadroom);
+  }
+  return ErrorCode{};
+}
+
 auto EndpointNode::GetOutputSink() -> std::shared_ptr<PipelineSink<Packet>> {
   auto sink = _OutputSink.lock();
   if (!sink) {

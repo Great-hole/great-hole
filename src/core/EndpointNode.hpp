@@ -2,10 +2,14 @@
 
 #include <atomic>
 #include <cstddef>
+#include <expected>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <typeindex>
+#include <vector>
 
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
@@ -13,6 +17,7 @@
 #include "ErrorCode.hpp"
 #include "InterfaceCommonTypes.hpp"
 #include "Packet.hpp"
+#include "PacketConstraint.hpp"
 #include "PipelineNode.hpp"
 
 namespace gh {
@@ -20,7 +25,9 @@ namespace gh {
 // Pure single-caller adapter around gh::Endpoint.
 // Contains no internal mutex or queue; use FanInNode<Packet> before GetOutputSink()
 // when multiple upstream fibers write to the same endpoint.
-class EndpointNode final : public GraphWorkerNode, public std::enable_shared_from_this<EndpointNode> {
+class EndpointNode final : public PipelineNodeBase,
+                           public GraphWorkerNode,
+                           public std::enable_shared_from_this<EndpointNode> {
 public:
   explicit EndpointNode(std::shared_ptr<Endpoint> endpoint, std::string name = {},
                         std::size_t availableReadHeadroom = std::numeric_limits<std::size_t>::max());
@@ -31,8 +38,15 @@ public:
   EndpointNode(EndpointNode&&) = delete;
   auto operator=(EndpointNode&&) -> EndpointNode& = delete;
 
-  [[nodiscard]] auto GetName() const -> std::string { return _Name; }
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
   [[nodiscard]] auto GetWorkerName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> override;
+  [[nodiscard]] auto TranslateForwardConstraint(const std::optional<ConstraintBox>& input,
+                                                const PipelineEdgeInfo& outEdge) const
+      -> std::expected<ConstraintBox, ErrorCode> override;
+  auto OnResolvedOutputConstraint(const PipelineEdgeInfo& outEdge, const ConstraintBox& constraint)
+      -> ErrorCode override;
+
   [[nodiscard]] auto GetEndpoint() const -> std::shared_ptr<Endpoint> { return _Endpoint; }
   [[nodiscard]] auto GetTrafficStats() const -> Interface::TrafficStats { return _TrafficStats; }
 
@@ -63,6 +77,7 @@ public:
   void SwapEndpoint(std::shared_ptr<Endpoint> newEndpoint) { _Endpoint = std::move(newEndpoint); }
 
   auto RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> override;
+  void OnDetached() override { _ReadTarget.reset(); }
 
 private:
   class OutputSink final : public PipelineNodeBase, public PipelineSink<Packet> {

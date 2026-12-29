@@ -177,8 +177,10 @@ TEST(VpnServerTest, EndToEndBidirectionalRouting) {
     EXPECT_FALSE(co_await clientGraph->Start());
     auto clientTunNode = std::make_shared<EndpointNode>(clientTunChannel, "client_tun_node");
     auto clientUdpNode = std::make_shared<EndpointNode>(clientChannel, "client_udp_node");
-    EXPECT_FALSE(co_await clientGraph->AttachEndpoint(clientTunNode, clientUdpNode->GetOutputSink()));
-    EXPECT_FALSE(co_await clientGraph->AttachEndpoint(clientUdpNode, clientTunNode->GetOutputSink()));
+    clientTunNode->SetReadTarget(clientUdpNode->GetOutputSink());
+    EXPECT_FALSE(co_await clientGraph->AttachWorker(clientTunNode));
+    clientUdpNode->SetReadTarget(clientTunNode->GetOutputSink());
+    EXPECT_FALSE(co_await clientGraph->AttachWorker(clientUdpNode));
 
     // Wait for server notification / pipelines to set up
     boost::asio::steady_timer waitTimer(io.get_executor());

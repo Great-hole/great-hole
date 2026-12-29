@@ -7,8 +7,6 @@
 
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
-#include "Endpoint.hpp"
-#include "EndpointNode.hpp"
 #include "ErrorCode.hpp"
 #include "Fiber.hpp"
 #include "InterfaceCommonTypes.hpp"
@@ -32,22 +30,21 @@ public:
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
 
-  // Control-plane worker & endpoint lifecycle (safe to call from any fiber while running).
-  auto AttachEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<PipelineSink<Packet>> readTarget)
-      -> Omni::Fiber::Coroutine<ErrorCode>;
-  auto DetachEndpoint(std::shared_ptr<EndpointNode> epNode) -> Omni::Fiber::Coroutine<ErrorCode>;
-  auto ReplaceEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<Endpoint> newEndpoint)
-      -> Omni::Fiber::Coroutine<ErrorCode>;
-
-  // Executes a control-plane task on PipelineGraph's own worker fiber (useful for
-  // starting/stopping ServiceBase-owned endpoints migrated from arbitrary caller fibers).
-  auto RunOnControlFiber(std::function<Omni::Fiber::Coroutine<ErrorCode>()> task) -> Omni::Fiber::Coroutine<ErrorCode>;
-
+  // Control-plane worker lifecycle (safe to call from any fiber while running).
   auto AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
 
+  // Stops a worker on the control fiber, runs an optional mutation callback while stopped,
+  // re-resolves constraints, and respawns the worker.
+  auto RestartWorker(std::shared_ptr<GraphWorkerNode> worker, std::function<void()> onStopped = {})
+      -> Omni::Fiber::Coroutine<ErrorCode>;
+
+  // Executes a control-plane task on PipelineGraph's own worker fiber (useful for
+  // starting/stopping ServiceBase-owned resources migrated from arbitrary caller fibers).
+  auto RunOnControlFiber(std::function<Omni::Fiber::Coroutine<ErrorCode>()> task) -> Omni::Fiber::Coroutine<ErrorCode>;
+
   // Runs forward + backward constraint propagation over the active DAG, checks
-  // satisfiability, rejects cycles, and bumps EndpointNode read headroom as needed.
+  // satisfiability, rejects cycles, and commits resolved constraints to nodes.
   auto ResolveConstraints() -> ErrorCode;
 
   [[nodiscard]] auto GetSnapshot() const -> Interface::GraphSnapshot;
@@ -75,8 +72,7 @@ private:
     }
   };
 
-  auto ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot,
-                             const std::shared_ptr<PipelineNodeBase>& pendingWorkerNode = nullptr) -> ErrorCode;
+  auto ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase>& pendingWorkerNode = nullptr) -> ErrorCode;
   auto SpawnWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto StopWorkerOnControlFiber(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
 

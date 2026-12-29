@@ -17,10 +17,12 @@
 #include "ErrorCode.hpp"
 #include "Event.hpp"
 #include "Fiber.hpp"
+#include "FilterNode.hpp"
 #include "FilterXor.hpp"
 #include "GetCurrentOmniFiber.hpp"
 #include "Manager.hpp"
 #include "Packet.hpp"
+#include "PacketConstraint.hpp"
 #include "Pipe.hpp"
 #include "PipelineConstraint.hpp"
 #include "PipelineGraph.hpp"
@@ -487,8 +489,10 @@ TEST(PipelineGraphTest, TwoEndpointPassThroughAndFilterOrderAndStats) {
     auto filterFwd = std::make_shared<FilterNode>("fwd", filter, node2->GetOutputSink());
     auto filterRev = std::make_shared<FilterNode>("rev", filter, node1->GetOutputSink());
 
-    EXPECT_FALSE(co_await graph->AttachEndpoint(node1, filterFwd));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(node2, filterRev));
+    node1->SetReadTarget(filterFwd);
+    EXPECT_FALSE(co_await graph->AttachWorker(node1));
+    node2->SetReadTarget(filterRev);
+    EXPECT_FALSE(co_await graph->AttachWorker(node2));
 
     // Forward: ep1 -> FilterXor(0x5A) -> ep2
     co_await ep1->PushIncoming(MakePacket(0x11, 4));
@@ -641,14 +645,16 @@ TEST(PipelineGraphTest, ReplaceEndpointHotSwapsAndEofIsolatesBranch) {
     bool siblingEof = false;
     nodeSibling->SetOnEof([&]() { siblingEof = true; });
 
-    EXPECT_FALSE(co_await graph->AttachEndpoint(nodeMain, sink));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(nodeSibling, sink));
+    nodeMain->SetReadTarget(sink);
+    EXPECT_FALSE(co_await graph->AttachWorker(nodeMain));
+    nodeSibling->SetReadTarget(sink);
+    EXPECT_FALSE(co_await graph->AttachWorker(nodeSibling));
 
     co_await epOld->PushIncoming(MakePacket(0x01, 2));
     co_await sink->WaitReceivedCount(1);
     epSibling->CloseIncoming();
 
-    EXPECT_FALSE(co_await graph->ReplaceEndpoint(nodeMain, epNew));
+    EXPECT_FALSE(co_await graph->RestartWorker(nodeMain, [&]() { nodeMain->SwapEndpoint(epNew); }));
     co_await epNew->PushIncoming(MakePacket(0x02, 2));
     co_await sink->WaitReceivedCount(2);
 
@@ -790,7 +796,8 @@ TEST(PipelineGraphTest, HeadroomAccumulatesAndFanOutMergesAndDynamicAttachBumps)
     auto smallBranch = std::make_shared<RecordingSink>("small", ErrorCode{}, 2);
     fanOut->AddTarget(smallBranch, true);
 
-    EXPECT_FALSE(co_await graph->AttachEndpoint(epNode, fanOut));
+    epNode->SetReadTarget(fanOut);
+    EXPECT_FALSE(co_await graph->AttachWorker(epNode));
     EXPECT_EQ(epNode->GetReadHeadroom(), 2U);
 
     // Add a chained branch requiring 4 (prepend) + 3 (sink) = 7 bytes.
@@ -834,15 +841,16 @@ TEST(PipelineGraphTest, HeadroomConflictAndCycleAreRejected) {
     // Fixed producer cap = 4 bytes, downstream requires 6 bytes -> rejected.
     auto epNode = std::make_shared<EndpointNode>(ep, "fixedNode", 4);
     auto sink = std::make_shared<RecordingSink>("sink6", ErrorCode{}, 6);
-    EXPECT_EQ(co_await graph->AttachEndpoint(epNode, sink), Error(AppErrorCategory::kInvalidPacketReserved));
+    epNode->SetReadTarget(sink);
+    EXPECT_EQ(co_await graph->AttachWorker(epNode), Error(AppErrorCategory::kInvalidPacketReserved));
 
     // Cycle detection: nodeA -> nodeB -> nodeA.
     auto nodeA = std::make_shared<HeaderPrependNode>("A", 2, nullptr);
     auto nodeB = std::make_shared<HeaderPrependNode>("B", 2, nodeA);
     nodeA->SetNext(nodeB);
     auto epNodeUnbounded = std::make_shared<EndpointNode>(ep, "unboundedNode");
-    EXPECT_EQ(co_await graph->AttachEndpoint(epNodeUnbounded, nodeA),
-              std::make_error_code(std::errc::invalid_argument));
+    epNodeUnbounded->SetReadTarget(nodeA);
+    EXPECT_EQ(co_await graph->AttachWorker(epNodeUnbounded), std::make_error_code(std::errc::invalid_argument));
     nodeA->SetNext(nullptr); // Break cycle for clean teardown.
 
     EXPECT_FALSE(co_await graph->Stop());
@@ -872,7 +880,8 @@ TEST(PipelineGraphTest, BatchNodeTranslatesConstraintsAcrossMessageTypes) {
     auto batchSink = std::make_shared<BatchSink>("batch_sink", 5, 2);
     auto batchNode = std::make_shared<BatchNode>("batcher", 8, batchSink);
 
-    EXPECT_FALSE(co_await graph->AttachEndpoint(epNode, batchNode));
+    epNode->SetReadTarget(batchNode);
+    EXPECT_FALSE(co_await graph->AttachWorker(epNode));
     // Backward translation propagated per-packet headroom 5 across Packet <-> std::span<Packet>.
     EXPECT_EQ(epNode->GetReadHeadroom(), 5U);
     // Downstream MaxBatchSize=2 clamped BatchNode's effective batch size from 8 -> 2.

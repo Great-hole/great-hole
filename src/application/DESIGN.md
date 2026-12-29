@@ -195,7 +195,7 @@ Sessions are represented by `VpnClientSession`, which manages its state via an e
   - `VpnClient::DoStart()` attaches `OsEndpoint` and every endpoint returned by `RoutingMode::GetLocalEndpoints()`.
   - `AttachLocalEndpoint()` / `DetachLocalEndpoint()` manage local `DnsPacketEndpoint` branches strictly on the control plane.
   - `OnChannelEstablished()` / `OnChannelClosed()` attach/detach session branches via `PipelineGraph` and accumulate `BranchNode->GetTrafficStats()`.
-  - `MigrateTun()` starts `newTun`, hot-swaps it via `Graph->ReplaceEndpoint(OsEndpoint, newTun)`, drains any in-flight `oldTun->Write()` via `OsFanIn->Drain()`, and stops `oldTun`.
+  - `MigrateTun()` starts `newTun`, hot-swaps it via `Graph->RestartWorker(OsEndpoint, [&] { OsEndpoint->SwapEndpoint(newTun); })`, drains any in-flight `oldTun->Write()` via `OsFanIn->Drain()`, and stops `oldTun`.
 
 ---
 

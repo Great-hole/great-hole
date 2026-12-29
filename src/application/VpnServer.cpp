@@ -7,6 +7,7 @@
 #include <boost/asio/ip/address_v6.hpp>
 #include <boost/log/trivial.hpp>
 
+#include "FilterNode.hpp"
 #include "PipelineNode.hpp"
 
 namespace gh {
@@ -58,11 +59,11 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
     if (endpoint.TunNode || endpoint.UdpNode || endpoint.TunChannel) {
       BOOST_LOG_TRIVIAL(warning) << "VpnServer: Client session already exists, cleaning up old session";
       if (endpoint.TunNode) {
-        co_await _Graph->DetachEndpoint(endpoint.TunNode);
+        co_await _Graph->DetachWorker(endpoint.TunNode);
         endpoint.TunNode.reset();
       }
       if (endpoint.UdpNode) {
-        co_await _Graph->DetachEndpoint(endpoint.UdpNode);
+        co_await _Graph->DetachWorker(endpoint.UdpNode);
         endpoint.UdpNode.reset();
       }
       if (endpoint.TunChannel) {
@@ -92,17 +93,21 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
                                               _Filter, std::move(udpToTun));
     }
 
-    auto errTun = co_await _Graph->AttachEndpoint(tunNode, std::move(tunToUdp));
+    tunNode->SetReadTarget(std::move(tunToUdp));
+    auto errTun = co_await _Graph->AttachWorker(tunNode);
     if (errTun) {
+      tunNode->SetReadTarget(nullptr);
       BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach tun endpoint node: " << errTun.message();
       co_await _TunSplit->RemoveChannel(tunChannel);
       co_return;
     }
 
-    auto errUdp = co_await _Graph->AttachEndpoint(udpNode, std::move(udpToTun));
+    udpNode->SetReadTarget(std::move(udpToTun));
+    auto errUdp = co_await _Graph->AttachWorker(udpNode);
     if (errUdp) {
+      udpNode->SetReadTarget(nullptr);
       BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach udp endpoint node: " << errUdp.message();
-      co_await _Graph->DetachEndpoint(tunNode);
+      co_await _Graph->DetachWorker(tunNode);
       co_await _TunSplit->RemoveChannel(tunChannel);
       co_return;
     }
@@ -121,10 +126,10 @@ auto VpnServer::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
       BOOST_LOG_TRIVIAL(info) << "VpnServer: Cleaning up disconnected client session";
       if (_Graph) {
         if (endpoint.TunNode) {
-          co_await _Graph->DetachEndpoint(endpoint.TunNode);
+          co_await _Graph->DetachWorker(endpoint.TunNode);
         }
         if (endpoint.UdpNode) {
-          co_await _Graph->DetachEndpoint(endpoint.UdpNode);
+          co_await _Graph->DetachWorker(endpoint.UdpNode);
         }
       }
       endpoint.TunNode.reset();

@@ -20,6 +20,7 @@
 #include "Endpoint.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
+#include "FilterNode.hpp"
 #include "InterfaceCommonTypes.hpp"
 #include "ResolverHelper.hpp"
 #include "ServiceBase.hpp"
@@ -251,8 +252,10 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_return err;
   }
 
-  err = co_await _RunningContext->Graph->AttachEndpoint(_RunningContext->OsEndpoint, _RunningContext->OutboundRouter);
+  _RunningContext->OsEndpoint->SetReadTarget(_RunningContext->OutboundRouter);
+  err = co_await _RunningContext->Graph->AttachWorker(_RunningContext->OsEndpoint);
   if (err) {
+    _RunningContext->OsEndpoint->SetReadTarget(nullptr);
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach OS endpoint: " << err.message();
     co_await _RunningContext->Graph->RunOnControlFiber(
         [initialTun]() -> Omni::Fiber::Coroutine<ErrorCode> { co_return co_await initialTun->Stop(); });
@@ -293,7 +296,7 @@ auto VpnClient::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   }
 
   if (_RunningContext->Graph && _RunningContext->OsEndpoint) {
-    co_await _RunningContext->Graph->DetachEndpoint(_RunningContext->OsEndpoint);
+    co_await _RunningContext->Graph->DetachWorker(_RunningContext->OsEndpoint);
   }
 
   for (const auto& session : _Sessions) {
@@ -303,7 +306,7 @@ auto VpnClient::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   _RunningContext->OutboundRouter->ClearLocalBranches();
   for (auto& [weakListener, entry] : _RunningContext->LocalBranches) {
     if (_RunningContext->Graph && entry.BranchNode) {
-      co_await _RunningContext->Graph->DetachEndpoint(entry.BranchNode);
+      co_await _RunningContext->Graph->DetachWorker(entry.BranchNode);
     }
   }
   _RunningContext->LocalBranches.clear();
@@ -340,8 +343,10 @@ auto VpnClient::AttachLocalEndpoint(std::shared_ptr<DnsPacketEndpoint> endpoint)
                                                       *_ConnectionTracker, *_RunningContext->Mode,
                                                       std::weak_ptr<VpnClientSession>{}, _RunningContext->OsFanIn);
 
-  auto errAttach = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundNode);
+  branchNode->SetReadTarget(inboundNode);
+  auto errAttach = co_await _RunningContext->Graph->AttachWorker(branchNode);
   if (errAttach) {
+    branchNode->SetReadTarget(nullptr);
     co_return errAttach;
   }
 
@@ -368,7 +373,7 @@ auto VpnClient::DetachLocalEndpoint(const std::shared_ptr<DnsPacketEndpoint>& en
   _RunningContext->LocalBranches.erase(iter);
 
   if (_RunningContext->Graph && entry.BranchNode) {
-    co_await _RunningContext->Graph->DetachEndpoint(entry.BranchNode);
+    co_await _RunningContext->Graph->DetachWorker(entry.BranchNode);
   }
 }
 
@@ -486,8 +491,10 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
                                                        _RunningContext->Filter, inboundTarget);
         }
 
-        auto err = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundTarget);
+        branchNode->SetReadTarget(inboundTarget);
+        auto err = co_await _RunningContext->Graph->AttachWorker(branchNode);
         if (err) {
+          branchNode->SetReadTarget(nullptr);
           BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach channel branch for " << data.Channel->GetName()
                                    << ": " << err.message();
           _Callbacks.OnEndpointStateChanged(session, TunnelState::Failed,
@@ -520,14 +527,14 @@ auto VpnClient::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
 
   co_await session->State.Action(Overload{
       [&](C<VpnClientSession::State::kRunning>, auto& data) -> Omni::Fiber::Coroutine<VpnClientSession::ActionStopped> {
-        co_await _RunningContext->Graph->DetachEndpoint(data.BranchNode);
+        co_await _RunningContext->Graph->DetachWorker(data.BranchNode);
         session->AccumulatedStats += data.BranchNode->GetTrafficStats();
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Starting, "");
         co_return VpnClientSession::ActionStopped{.Channel = data.Channel};
       },
       [&](C<VpnClientSession::State::kStopping>,
           auto& data) -> Omni::Fiber::Coroutine<VpnClientSession::ActionStopped> {
-        co_await _RunningContext->Graph->DetachEndpoint(data.BranchNode);
+        co_await _RunningContext->Graph->DetachWorker(data.BranchNode);
         session->AccumulatedStats += data.BranchNode->GetTrafficStats();
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Stopped, "");
         co_return VpnClientSession::ActionStopped{.Channel = data.Channel};
@@ -555,7 +562,9 @@ auto VpnClient::MigrateTun() -> Omni::Fiber::Coroutine<ErrorCode> {
   }
 
   auto oldTun = _RunningContext->Tun;
-  auto errReplace = co_await _RunningContext->Graph->ReplaceEndpoint(_RunningContext->OsEndpoint, newTun);
+  auto osEndpoint = _RunningContext->OsEndpoint;
+  auto errReplace = co_await _RunningContext->Graph->RestartWorker(
+      osEndpoint, [osEndpoint, newTun]() { osEndpoint->SwapEndpoint(newTun); });
   if (errReplace) {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to replace TUN endpoint in graph: " << errReplace.message();
     co_await _RunningContext->Graph->RunOnControlFiber(

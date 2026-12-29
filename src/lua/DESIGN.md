@@ -10,7 +10,7 @@ This document describes the internal architecture of the Lua scripting host, cor
 - **Async Yield/Resume Model & No-`longjmp`-in-C++ Rule**:
   - Standard Lua C error-raising APIs (`luaL_check*`, `luaL_opt*`, `luaL_argerror`, `luaL_error`, `lua_error`) unwind via `longjmp`, which skips C++ destructors of live stack objects (`std::string`, `std::vector`, `std::shared_ptr`, `std::exception`, etc.) and causes undefined behavior / leaks.
   - **Rule**: No C++ binding body wrapped in `SafeCall<Fn>` or `SafeYield<Fn>` (nor `LuaSafeUserData::Get` / `Gc`) may call any `longjmp`-raising Lua API on argument/type validation failures. All validation must use the `Safe*` helpers in `LuaLibCommon.hpp` (or throw C++ exceptions directly).
-  - Synchronous C++ bindings are wrapped in `SafeCall<Fn>` and asynchronous bindings (anything that `co_await`s OmniFiber operations such as `Start()`, `Stop()`, `AttachEndpoint()`, `Drain()`) are wrapped in `SafeYield<Fn>`.
+  - Synchronous C++ bindings are wrapped in `SafeCall<Fn>` and asynchronous bindings (anything that `co_await`s OmniFiber operations such as `Start()`, `Stop()`, `AttachWorker()`, `Drain()`) are wrapped in `SafeYield<Fn>`.
   - Inside `SafeCall` / `SafeYield`, `catch (std::exception const& e)` (and `catch (...)`) pushes the error string onto the Lua stack with `lua_pushstring` (avoiding `luaL_error` format-string hazards), sets a `bool hasError = true` flag, and exits the `try`/`catch` block so the caught exception object is destroyed cleanly before invoking `return lua_error(L);`.
   - Inside `SafeYield<Fn>`, `Fn` calls `interface.Schedule([capture...](lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> { ... })` and `SafeYield` returns `lua_yieldk(L, 0, 0, SafeYieldContinue)` after exiting the `try`/`catch` block.
   - `LuaEngine::RunLoop` catches `LUA_YIELD` and wraps `co_await _Interface.Resume(co, nres)` in `try`/`catch`:
@@ -44,7 +44,7 @@ Defined in `LuaLibCommon.hpp`:
 
 ### C++ Primitive Layer
 - Registers constructors (`hole.graph`, `hole.endpoint_node`, `hole.is_endpoint_node`, `hole.filter_node` for single-filter `FilterNode(name, filter, next)`, `hole.fan_in`, `hole.fan_out`) and metatables for `Hole.graph`, `Hole.endpoint-node`, `Hole.pipeline-node`, `Hole.fan-in`, and `Hole.fan-out`.
-- All Lua pipeline node bindings are currently scoped to `Packet` (`PipelineSink<Packet>`, `FanInNode<Packet>`, `FanOutNode<Packet>`). Incompatible type checks and constraint failures from `AttachEndpoint()` throw C++ exceptions caught cleanly by `SafeCall` / `SafeYield` (no `longjmp` in C++).
+- All Lua pipeline node bindings are currently scoped to `Packet` (`PipelineSink<Packet>`, `FanInNode<Packet>`, `FanOutNode<Packet>`). Incompatible type checks and constraint failures from `AttachWorker()` throw C++ exceptions caught cleanly by `SafeCall` / `SafeYield` (no `longjmp` in C++).
 - `PushGraphSnapshot` converts `Interface::GraphSnapshot` into `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } }` and is shared between `graph:snapshot()` and `vpn_server:snapshot()`.
 
 ### `init.lua` Extension Mechanism

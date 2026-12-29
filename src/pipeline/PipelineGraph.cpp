@@ -37,8 +37,8 @@ auto PipelineGraph::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
     }
   }
   for (const auto& entry : _Workers) {
-    if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
-      epNode->SetReadTarget(nullptr);
+    if (entry.Worker) {
+      entry.Worker->OnDetached();
     }
   }
   _Workers.clear();
@@ -89,9 +89,12 @@ auto PipelineGraph::AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
   if (_State != State::kRunning) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
+  if (!worker) {
+    co_return std::make_error_code(std::errc::invalid_argument);
+  }
   auto res = co_await RunInService([this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
     if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(worker); pipeNode) {
-      if (auto errConstraint = ResolveConstraintsFor(std::nullopt, pipeNode); errConstraint) {
+      if (auto errConstraint = ResolveConstraintsFor(pipeNode); errConstraint) {
         co_return errConstraint;
       }
     }
@@ -104,11 +107,17 @@ auto PipelineGraph::AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
 }
 
 auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode> {
-  if (_State != State::kRunning) {
+  if (!worker) {
     co_return ErrorCode{};
   }
-  auto res = co_await RunInService([this, worker = std::move(worker)]() -> Omni::Fiber::Coroutine<ErrorCode> {
-    co_return co_await StopWorkerOnControlFiber(worker);
+  if (_State != State::kRunning) {
+    worker->OnDetached();
+    co_return ErrorCode{};
+  }
+  auto res = co_await RunInService([this, worker]() -> Omni::Fiber::Coroutine<ErrorCode> {
+    auto err = co_await StopWorkerOnControlFiber(worker);
+    worker->OnDetached();
+    co_return err;
   });
   if (!res.has_value()) {
     co_return Error(AppErrorCategory::kOperationAborted);
@@ -116,50 +125,27 @@ auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
   co_return res.value();
 }
 
-auto PipelineGraph::AttachEndpoint(std::shared_ptr<EndpointNode> epNode,
-                                   std::shared_ptr<PipelineSink<Packet>> readTarget)
-    -> Omni::Fiber::Coroutine<ErrorCode> {
-  if (!epNode) {
-    co_return std::make_error_code(std::errc::invalid_argument);
-  }
-  auto prevTarget = epNode->GetReadTarget();
-  epNode->SetReadTarget(std::move(readTarget));
-
-  if (auto errConstraint = ResolveConstraintsFor(*epNode); errConstraint) {
-    epNode->SetReadTarget(std::move(prevTarget));
-    co_return errConstraint;
-  }
-
-  auto errAttach = co_await AttachWorker(std::move(epNode));
-  if (errAttach) {
-    co_return errAttach;
-  }
-  co_return ErrorCode{};
-}
-
-auto PipelineGraph::DetachEndpoint(std::shared_ptr<EndpointNode> epNode) -> Omni::Fiber::Coroutine<ErrorCode> {
-  if (!epNode) {
-    co_return ErrorCode{};
-  }
-  auto err = co_await DetachWorker(epNode);
-  epNode->SetReadTarget(nullptr);
-  co_return err;
-}
-
-auto PipelineGraph::ReplaceEndpoint(std::shared_ptr<EndpointNode> epNode, std::shared_ptr<Endpoint> newEndpoint)
+auto PipelineGraph::RestartWorker(std::shared_ptr<GraphWorkerNode> worker, std::function<void()> onStopped)
     -> Omni::Fiber::Coroutine<ErrorCode> {
   if (_State != State::kRunning) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
-  if (!epNode || !newEndpoint) {
+  if (!worker) {
     co_return std::make_error_code(std::errc::invalid_argument);
   }
-  auto res = co_await RunInService(
-      [this, epNode = std::move(epNode), newEndpoint = std::move(newEndpoint)]() -> Omni::Fiber::Coroutine<ErrorCode> {
-        co_await StopWorkerOnControlFiber(epNode);
-        epNode->SwapEndpoint(newEndpoint);
-        co_return co_await SpawnWorkerOnControlFiber(epNode);
-      });
+  auto res = co_await RunInService([this, worker = std::move(worker),
+                                    onStopped = std::move(onStopped)]() -> Omni::Fiber::Coroutine<ErrorCode> {
+    co_await StopWorkerOnControlFiber(worker);
+    if (onStopped) {
+      onStopped();
+    }
+    if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(worker); pipeNode) {
+      if (auto errConstraint = ResolveConstraintsFor(pipeNode); errConstraint) {
+        co_return errConstraint;
+      }
+    }
+    co_return co_await SpawnWorkerOnControlFiber(worker);
+  });
   if (!res.has_value()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
@@ -182,14 +168,12 @@ auto PipelineGraph::RunOnControlFiber(std::function<Omni::Fiber::Coroutine<Error
   co_return res.value();
 }
 
-auto PipelineGraph::ResolveConstraints() -> ErrorCode { return ResolveConstraintsFor(std::nullopt); }
+auto PipelineGraph::ResolveConstraints() -> ErrorCode { return ResolveConstraintsFor(); }
 
-auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wrapper<EndpointNode>>& pendingRoot,
-                                          const std::shared_ptr<PipelineNodeBase>& pendingWorkerNode) -> ErrorCode {
+auto PipelineGraph::ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase>& pendingWorkerNode) -> ErrorCode {
   struct EdgeRecord {
     std::size_t Id = 0;
     std::shared_ptr<PipelineNodeBase> FromNode;
-    std::optional<std::reference_wrapper<EndpointNode>> RootEndpoint;
     PipelineEdgeInfo Info;
   };
 
@@ -198,7 +182,6 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
   std::map<std::shared_ptr<PipelineNodeBase>, std::size_t> nodeIndex;
   std::map<std::size_t, std::vector<std::size_t>> incoming;
   std::map<std::size_t, std::vector<std::size_t>> outgoing;
-  std::vector<std::pair<std::reference_wrapper<EndpointNode>, std::size_t>> rootEdges;
 
   auto registerNode = [&](const std::shared_ptr<PipelineNodeBase>& node) -> std::size_t {
     if (auto iter = nodeIndex.find(node); iter != nodeIndex.end()) {
@@ -210,37 +193,10 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
     return idx;
   };
 
-  std::set<EndpointNode*> seenRoots;
-  auto visitRoot = [&](EndpointNode& epNode) {
-    if (!seenRoots.insert(&epNode).second) {
-      return;
-    }
-    auto readTarget = epNode.GetReadTarget();
-    auto edgeOpt = MakePipelineEdge(readTarget);
-    if (!edgeOpt.has_value()) {
-      return;
-    }
-    auto toIdx = registerNode(edgeOpt->Target);
-    auto edgeId = edges.size();
-    edges.push_back(EdgeRecord{
-        .Id = edgeId,
-        .FromNode = nullptr,
-        .RootEndpoint = std::ref(epNode),
-        .Info = std::move(*edgeOpt),
-    });
-    incoming[toIdx].push_back(edgeId);
-    rootEdges.emplace_back(std::ref(epNode), edgeId);
-  };
-
   for (const auto& entry : _Workers) {
-    if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
-      visitRoot(*epNode);
-    } else if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
+    if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
       registerNode(pipeNode);
     }
-  }
-  if (pendingRoot.has_value()) {
-    visitRoot(pendingRoot->get());
   }
   if (pendingWorkerNode) {
     registerNode(pendingWorkerNode);
@@ -258,7 +214,6 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
       edges.push_back(EdgeRecord{
           .Id = edgeId,
           .FromNode = node,
-          .RootEndpoint = std::nullopt,
           .Info = std::move(edgeInfo),
       });
       outgoing[idx].push_back(edgeId);
@@ -273,11 +228,7 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
   // Kahn's topological sort to detect cycles and order constraint passes.
   std::vector<std::size_t> inDegree(nodes.size(), 0);
   for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
-    for (auto edgeId : incoming[idx]) {
-      if (edges[edgeId].FromNode) {
-        ++inDegree[idx];
-      }
-    }
+    inDegree[idx] = incoming[idx].size();
   }
 
   std::queue<std::size_t> ready;
@@ -308,14 +259,6 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
 
   std::vector<std::optional<ConstraintBox>> forwardConstraints(edges.size());
   std::vector<std::optional<ConstraintBox>> backwardConstraints(edges.size());
-
-  // Seed root EndpointNode outgoing edges with their available headroom.
-  for (const auto& [epRef, edgeId] : rootEdges) {
-    forwardConstraints[edgeId] = ConstraintBox::Make<Packet>(PacketConstraint{
-        .RequiredHeadroom = 0,
-        .AvailableHeadroom = epRef.get().GetAvailableReadHeadroom(),
-    });
-  }
 
   // Forward pass (producer -> consumer).
   for (auto curIdx : topoOrder) {
@@ -424,7 +367,7 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
     resolvedConstraints[edge.Id] = std::move(resolved);
   }
 
-  // Commit resolved constraints to nodes and root EndpointNodes (bump headroom only).
+  // Commit resolved constraints to nodes.
   for (const auto& edge : edges) {
     const auto& resolved = resolvedConstraints[edge.Id];
     if (!resolved.has_value()) {
@@ -437,16 +380,6 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
     }
     if (auto err = edge.Info.Target->OnResolvedInputConstraint(*resolved); err) {
       return err;
-    }
-  }
-
-  for (const auto& [epRef, edgeId] : rootEdges) {
-    const auto& resolved = resolvedConstraints[edgeId];
-    if (!resolved.has_value()) {
-      continue;
-    }
-    if (const auto* pktConstraint = resolved->TryGet<Packet>(); pktConstraint != nullptr) {
-      epRef.get().BumpReadHeadroom(pktConstraint->RequiredHeadroom);
     }
   }
 
@@ -468,17 +401,7 @@ auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
   snapshot.Workers.reserve(_Workers.size());
   for (const auto& entry : _Workers) {
     snapshot.Workers.push_back(entry.Worker->GetWorkerName());
-    if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
-      if (auto readTarget = epNode->GetReadTarget(); readTarget) {
-        auto targetBase = std::dynamic_pointer_cast<PipelineNodeBase>(readTarget);
-        if (targetBase) {
-          addEdge(epNode->GetName(), targetBase->GetName());
-          if (visited.insert(targetBase).second) {
-            queue.push_back(std::move(targetBase));
-          }
-        }
-      }
-    } else if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
+    if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {
       if (visited.insert(pipeNode).second) {
         queue.push_back(std::move(pipeNode));
       }

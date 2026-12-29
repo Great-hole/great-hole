@@ -389,7 +389,8 @@ TEST(PacketOperatorTest, ConstraintNegotiationHeadroomAndWorkerSnapshot) {
     auto graph = std::make_shared<PipelineGraph>("op_constraint_graph");
     EXPECT_FALSE(co_await graph->Start());
     EXPECT_FALSE(co_await graph->AttachWorker(nodeA));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(srcNode, nodeA));
+    srcNode->SetReadTarget(nodeA);
+    EXPECT_FALSE(co_await graph->AttachWorker(srcNode));
     EXPECT_FALSE(co_await graph->AttachWorker(nodeB));
 
     EXPECT_EQ(srcNode->GetReadHeadroom(), 0U);
