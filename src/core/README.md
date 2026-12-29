@@ -15,6 +15,7 @@ Endpoints abstract data sources and sinks. They represent network interfaces, so
 ### 2. Filters (`Filter.hpp`)
 Filters process packet payloads as they flow through pipelines.
 - **`FilterXor`**: Simple byte-wise XOR obfuscation filter.
+- **`FilterLossSimulator`** (`LossSimulator.hpp`): Deterministic/seeded packet-loss simulator supporting 7 loss models (`Disabled`, `Bernoulli`, `Gilbert`, `GilbertElliott`, `Sinusoidal`, `Step`, `CongestionWave`) with optional FEC control-frame bypass.
 
 ### 3. Directed Graph Pipeline (`PipelineGraph.hpp`, `PipelineConstraint.hpp`)
 - **`PipelineGraph`**: Directed acyclic graph (DAG) pipeline engine for point-to-point and multi-input / multi-output topologies with build-time constraint negotiation:
@@ -30,6 +31,13 @@ A header-only declarative framework for validating, building, and parsing binary
 - **`PacketField`**: Concepts for numeric types, enums, raw arrays, and aliases.
 - **`PacketComponentContainer`**: Containers mapping fields to layout offsets and chaining next components.
 - **`PacketComponentEnumMap`**: Maps dynamic packet structures based on a leading enum indicator.
+
+### 5. Forward Error Correction Codec (`RS256.hpp`, `FecProtocol.hpp`, `AdaptiveOverhead.hpp`, `FecCodec.hpp`, `RsCodec.hpp`)
+Cross-platform C++23 systematic Reed-Solomon packet erasure recovery and adaptive redundancy control:
+- **`RS256`**: GF(256) (`0x11D`) Cauchy systematic Reed-Solomon encoder/decoder (strictly MDS for all `srcCount + repairCount <= 256`).
+- **`FecProtocol`**: Versioned (`kFecProtocolVersion = 1`) big-endian wire framing built on `PacketBuilder.hpp` (`kSource`, `kRepair`, `kSmall`, `kPing`, `kFeedback`).
+- **`AdaptiveOverhead`**: 8 pluggable redundancy controllers (`Static`, `EwmaStatic`, `EwmaDynamic`, `Pi`, `Mimd`, `Quantile`, `BurstAware`, `Gradient`) plus `ComputeFiniteBlockRepairs` exact Binomial-tail and Markov burst-variance (`B <= 2.5`) repair sizing.
+- **`FecSession` & `RsCodec`**: Lock-free shared session telemetry (`FecMetricsSnapshot`, RTT EWMA, raw wire loss/burst feedback) and stateful Cauchy RS encoder/decoder supporting 1..8 lane block interleaving, bounded `ReorderHoldMs`, 512-packet small-frame dedup, `LossDeadband`, and unilateral peer-restart sequence resync.
 
 ---
 
