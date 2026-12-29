@@ -24,26 +24,6 @@ namespace gh {
 
 namespace {
 
-auto AcquireCancellableLock(Omni::Fiber::Mutex& mutex, Cancel& cancel)
-    -> Omni::Fiber::Coroutine<std::unique_ptr<Omni::Fiber::LockGuard>> {
-  std::unique_ptr<Omni::Fiber::LockGuard> guard;
-  while (!guard) {
-    if (cancel.IsTriggered()) {
-      co_return nullptr;
-    }
-    auto [cancelFired, lockRes] = co_await Omni::Fiber::Select(
-        Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
-        Omni::Fiber::SelectPair(mutex, [](std::unique_ptr<Omni::Fiber::LockGuard> lockGuard) { return lockGuard; }));
-    if (cancelFired) {
-      co_return nullptr;
-    }
-    if (lockRes.has_value()) {
-      guard = std::move(lockRes.value());
-    }
-  }
-  co_return guard;
-}
-
 void BumpAtomicMax(std::atomic<std::size_t>& target, std::size_t required) {
   auto current = target.load(std::memory_order_relaxed);
   while (required > current && !target.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
@@ -122,7 +102,7 @@ auto PacketOperatorNode::ForwardPackets(const std::string& callerName, PacketOpe
   if (packets.empty()) {
     co_return ErrorCode{};
   }
-  auto guard = co_await AcquireCancellableLock(_WriteMutex, cancel);
+  auto guard = co_await _WriteMutex.Wait(cancel.GetFiberCancelEvent());
   if (!guard) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <format>
 #include <map>
 #include <memory>
@@ -14,11 +13,8 @@
 #include "Coroutine.hpp"
 #include "ErrorCode.hpp"
 #include "Mutex.hpp"
-#include "Packet.hpp"
 #include "PipelineConstraint.hpp"
 #include "PipelineNode.hpp"
-#include "Select.hpp"
-#include "SelectPair.hpp"
 
 namespace gh {
 
@@ -45,20 +41,9 @@ public:
   }
 
   auto Push(Msg& msg, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
-    std::unique_ptr<Omni::Fiber::LockGuard> guard;
-    while (!guard) {
-      if (cancel.IsTriggered()) {
-        co_return Error(AppErrorCategory::kOperationAborted);
-      }
-      auto [cancelFired, lockRes] = co_await Omni::Fiber::Select(
-          Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
-          Omni::Fiber::SelectPair(_Mutex, [](std::unique_ptr<Omni::Fiber::LockGuard> g) { return g; }));
-      if (cancelFired) {
-        co_return Error(AppErrorCategory::kOperationAborted);
-      }
-      if (lockRes.has_value()) {
-        guard = std::move(lockRes.value());
-      }
+    auto guard = co_await _Mutex.Wait(cancel.GetFiberCancelEvent());
+    if (!guard) {
+      co_return Error(AppErrorCategory::kOperationAborted);
     }
 
     auto output = _Output;
