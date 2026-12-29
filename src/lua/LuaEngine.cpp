@@ -20,10 +20,16 @@ auto LuaEngine::RunLoop(lua_State* co) -> Omni::Fiber::Coroutine<void> {
     case LUA_YIELD: {
       int resumeArgs = 0;
       try {
-        auto nargs = co_await _Interface.Resume(co, nres);
-        lua_pushinteger(co, nargs);
-        lua_pushboolean(co, 1);
-        resumeArgs = nargs + 2;
+        auto res = co_await _Interface.Resume(co, nres);
+        if (res.has_value()) {
+          lua_pushinteger(co, *res);
+          lua_pushboolean(co, 1);
+          resumeArgs = *res + 2;
+        } else {
+          lua_pushlstring(co, res.error().data(), res.error().size());
+          lua_pushboolean(co, 0);
+          resumeArgs = 2;
+        }
       } catch (const std::exception& e) {
         lua_pushstring(co, e.what());
         lua_pushboolean(co, 0);

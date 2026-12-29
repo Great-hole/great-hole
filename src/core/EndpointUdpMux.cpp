@@ -1,5 +1,8 @@
 #include "EndpointUdpMux.hpp"
 
+#include "UdpBatchRecv.hpp"
+#include <algorithm>
+
 #include <cassert>
 #include <cstdint>
 #include <expected>
@@ -132,14 +135,16 @@ auto UdpMux::RemoveChannel(uint8_t id) -> Omni::Fiber::Coroutine<void> {
 }
 
 auto UdpMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
-  while (!_Service.value()._Stop.IsTriggered()) {
-    Packet p;
-    boost::asio::ip::udp::endpoint peer;
+  constexpr std::size_t kRecvBatchSize = 32;
+  std::vector<Packet> packets(kRecvBatchSize);
+  std::vector<boost::asio::ip::udp::endpoint> peers(kRecvBatchSize);
 
-    auto [err, bytes_transferred] =
-        co_await _Socket.async_receive_from(boost::asio::mutable_buffer(p), peer, _Service.value()._Stop.AsioSlot()());
+  while (!_Service.value()._Stop.IsTriggered()) {
+    std::size_t packetsRead = 0;
+    const auto headroom = _ReadHeadroom.load(std::memory_order_relaxed);
+    auto err = co_await UdpRecvBatch(_Socket, packets, peers, headroom, packetsRead, _Service.value()._Stop);
     if (err) {
-      if (err == boost::asio::error::operation_aborted) {
+      if (err == std::errc::operation_canceled || _Service.value()._Stop.IsTriggered()) {
         BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") read loop cancelled";
       } else {
         BOOST_LOG_TRIVIAL(error) << "UdpMux(" << this << ") read error: " << err.message();
@@ -154,33 +159,36 @@ auto UdpMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
       }
       break;
     }
-    p._Length = bytes_transferred;
 
-    if (p.DataSize() < 1) {
-      BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") ignored empty packet from " << peer;
-      continue;
-    }
+    for (std::size_t i = 0; i < packetsRead; ++i) {
+      auto& p = packets[i];
+      auto& peer = peers[i];
+      if (p.DataSize() < 1) {
+        BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") ignored empty packet from " << peer;
+        continue;
+      }
 
-    uint8_t id = p.PopFront<uint8_t>();
-    auto it = _Channels.find(id);
-    if (it != _Channels.end()) {
-      if (it->second->GetPeer().has_value()) {
-        if (it->second->GetPeer().value() != peer) {
-          BOOST_LOG_TRIVIAL(info) << GetName() << " remaps peer " << it->second->GetPeer().value() << " to " << peer
-                                  << " for channel " << (int)id;
+      uint8_t id = p.PopFront<uint8_t>();
+      auto it = _Channels.find(id);
+      if (it != _Channels.end()) {
+        if (it->second->GetPeer().has_value()) {
+          if (it->second->GetPeer().value() != peer) {
+            BOOST_LOG_TRIVIAL(info) << GetName() << " remaps peer " << it->second->GetPeer().value() << " to " << peer
+                                    << " for channel " << (int)id;
+            it->second->GetPeer() = peer;
+          }
+        } else {
+          BOOST_LOG_TRIVIAL(info) << GetName() << " learns peer " << peer << " for channel " << (int)id;
           it->second->GetPeer() = peer;
         }
-      } else {
-        BOOST_LOG_TRIVIAL(info) << GetName() << " learns peer " << peer << " for channel " << (int)id;
-        it->second->GetPeer() = peer;
-      }
 
-      auto result = co_await it->second->Send(std::move(p));
-      if (!result.has_value()) {
-        BOOST_LOG_TRIVIAL(error) << it->second->GetName() << " send failed.";
+        auto result = co_await it->second->Send(std::move(p));
+        if (!result.has_value()) {
+          BOOST_LOG_TRIVIAL(error) << it->second->GetName() << " send failed.";
+        }
+      } else {
+        BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") packet from unknown channel ID: " << (int)id;
       }
-    } else {
-      BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") packet from unknown channel ID: " << (int)id;
     }
   }
 }
@@ -224,6 +232,13 @@ auto UdpMux::Channel::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
+void UdpMux::Channel::SetReadHeadroom(std::size_t headroom) {
+  auto current = _ReadHeadroom.load(std::memory_order_relaxed);
+  while (headroom > current && !_ReadHeadroom.compare_exchange_weak(current, headroom, std::memory_order_relaxed)) {
+  }
+  _Parent.BumpReadHeadroom(_ReadHeadroom.load(std::memory_order_relaxed));
+}
+
 auto UdpMux::Channel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
   auto [stopResult, pipeResult] =
       co_await Omni::Fiber::Select(Omni::Fiber::SelectPair(c.GetFiberCancelEvent(), [] -> void {}),
@@ -231,7 +246,19 @@ auto UdpMux::Channel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<Error
                                      if (data.has_value()) {
                                        auto& inner = data.value();
                                        if (inner.has_value()) {
-                                         p = std::move(inner.value());
+                                         auto& src = inner.value();
+                                         const std::size_t need =
+                                             std::max(p._Offset, _ReadHeadroom.load(std::memory_order_relaxed));
+                                         if (src._Offset < need) {
+                                           Packet padded(src._Length, need);
+                                           std::ranges::copy(src.Data(), padded.Data().begin());
+                                           if (src.HasMark()) {
+                                             padded.SetMark(src._Mark);
+                                           }
+                                           p = std::move(padded);
+                                         } else {
+                                           p = std::move(src);
+                                         }
                                          return ErrorCode{};
                                        } else {
                                          return inner.error();

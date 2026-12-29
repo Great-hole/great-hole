@@ -13,10 +13,11 @@ static void TunStart(lua_State* L) {
   auto& tun = *LuaTun::Get(L, 1);
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
 
-  interface.Schedule([tun](this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+  interface.ScheduleResult([tun](this auto self, lua_State* /*L*/,
+                                 int /*nres*/) -> Omni::Fiber::Coroutine<std::expected<int, std::string>> {
     ErrorCode err = co_await tun->Start();
     if (err) {
-      throw std::system_error(err, "tun start error");
+      co_return std::unexpected("tun start error: " + err.message());
     }
     co_return 0;
   });
@@ -47,13 +48,13 @@ static auto TunNew(lua_State* L) -> int {
     throw std::runtime_error("tun: expected (name [, options])");
   }
 
-  const char* name = luaL_checkstring(L, 1);
+  const char* name = SafeCheckString(L, 1);
   Tun::Options options{};
   if (top == 2) {
-    luaL_checktype(L, 2, LUA_TTABLE);
+    SafeCheckType(L, 2, LUA_TTABLE);
     lua_getfield(L, 2, "send_buffer_bytes");
     if (!lua_isnil(L, -1)) {
-      const lua_Integer sendBufferBytes = luaL_checkinteger(L, -1);
+      const lua_Integer sendBufferBytes = SafeCheckInteger(L, -1);
       if (sendBufferBytes <= 0 || sendBufferBytes > std::numeric_limits<int>::max()) {
         lua_pop(L, 1);
         throw std::runtime_error("tun: send_buffer_bytes must be a positive 32-bit integer");

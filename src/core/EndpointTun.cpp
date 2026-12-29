@@ -89,8 +89,42 @@ auto Tun::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCo
   }
   auto [err, bytesTransferred] =
       co_await _TunFileDescriptor.async_read_some(boost::asio::mutable_buffer(packet), cancel.AsioSlot()());
+  if (err == boost::asio::error::eof) {
+    packet._Length = 0;
+    co_return Error(AppErrorCategory::kEndOfStream);
+  }
   packet._Length = bytesTransferred;
   co_return err;
+}
+
+auto Tun::ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  packetsRead = 0;
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+  auto err = co_await Read(packets[0], cancel);
+  if (err) {
+    co_return err;
+  }
+  packetsRead = 1;
+
+  while (packetsRead < packets.size() && !cancel.IsTriggered()) {
+    boost::system::error_code rawEc;
+    const std::size_t bytes = _TunFileDescriptor.read_some(boost::asio::mutable_buffer(packets[packetsRead]), rawEc);
+    if (rawEc) {
+      if (rawEc == boost::asio::error::would_block || rawEc == boost::asio::error::try_again) {
+        break;
+      }
+      if (rawEc == boost::asio::error::eof) {
+        co_return Error(AppErrorCategory::kEndOfStream);
+      }
+      co_return ErrorCode(rawEc.value(), std::system_category());
+    }
+    packets[packetsRead]._Length = bytes;
+    ++packetsRead;
+  }
+  co_return ErrorCode{};
 }
 
 auto Tun::Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {

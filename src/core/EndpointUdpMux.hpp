@@ -1,6 +1,7 @@
 #pragma once
 
 #include <expected>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -39,6 +40,12 @@ public:
   auto RemoveChannel(uint8_t id) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(uint8_t id, Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void BumpReadHeadroom(std::size_t required) {
+    auto current = _ReadHeadroom.load(std::memory_order_relaxed);
+    while (required > current &&
+           !_ReadHeadroom.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
+    }
+  }
 
 protected:
   auto GetName() const -> std::string override;
@@ -52,6 +59,7 @@ private:
   boost::asio::ip::udp::socket _Socket;
   boost::asio::ip::udp::endpoint _Local;
   std::map<uint8_t, std::shared_ptr<Channel>> _Channels;
+  std::atomic<std::size_t> _ReadHeadroom{0};
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
 };
 
@@ -67,6 +75,7 @@ public:
   auto operator=(Channel&&) -> Channel& = delete;
 
   [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint8_t); }
+  void SetReadHeadroom(std::size_t headroom) override;
   auto Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
@@ -85,6 +94,7 @@ public:
 private:
   UdpMux& _Parent;
   uint8_t _Id;
+  std::atomic<std::size_t> _ReadHeadroom{0};
   Omni::Fiber::Pipe<std::expected<Packet, ErrorCode>> _Pipe;
   std::optional<boost::asio::ip::udp::endpoint> _Peer;
 };

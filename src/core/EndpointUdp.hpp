@@ -1,8 +1,11 @@
 #pragma once
 
 #include <expected>
+#include <atomic>
 #include <map>
+#include <cstddef>
 #include <memory>
+#include <span>
 
 #include <boost/asio.hpp>
 
@@ -37,7 +40,15 @@ public:
   auto CreateChannel(std::shared_ptr<ResolverEndpoint> resolver) -> Omni::Fiber::Coroutine<std::shared_ptr<UdpChannel>>;
   auto RemoveChannel(boost::asio::ip::udp::endpoint const& peer) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto WriteBatchTo(boost::asio::ip::udp::endpoint const& peer, std::span<Packet> packets,
+                    std::size_t& packetsWritten, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void BumpReadHeadroom(std::size_t required) {
+    auto current = _ReadHeadroom.load(std::memory_order_relaxed);
+    while (required > current &&
+           !_ReadHeadroom.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
+    }
+  }
 
 protected:
   auto GetName() const -> std::string override;
@@ -51,6 +62,7 @@ private:
   boost::asio::ip::udp::socket _Socket;
   boost::asio::ip::udp::endpoint _Local;
   std::map<boost::asio::ip::udp::endpoint, std::shared_ptr<UdpChannel>> _Channels;
+  std::atomic<std::size_t> _ReadHeadroom{0};
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
 };
 
@@ -64,8 +76,11 @@ public:
   UdpChannel(UdpChannel&&) = delete;
   auto operator=(UdpChannel&&) -> UdpChannel& = delete;
 
+  void SetReadHeadroom(std::size_t headroom) override;
   auto Read(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   auto GetName() const -> std::string override;
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
@@ -80,6 +95,7 @@ public:
 private:
   Udp& _Parent;
   boost::asio::ip::udp::endpoint _Peer;
+  std::atomic<std::size_t> _ReadHeadroom{0};
   Omni::Fiber::Pipe<std::expected<Packet, ErrorCode>> _Pipe;
 };
 

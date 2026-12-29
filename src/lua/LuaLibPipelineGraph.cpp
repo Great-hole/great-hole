@@ -76,10 +76,11 @@ void GraphStart(lua_State* L) {
   auto& graph = *LuaPipelineGraph::Get(L, 1);
   auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
 
-  interface.Schedule([graph](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+  interface.ScheduleResult([graph](this auto self, lua_State* /*L*/,
+                                   int /*nres*/) -> Omni::Fiber::Coroutine<std::expected<int, std::string>> {
     ErrorCode err = co_await graph->Start();
     if (err) {
-      throw std::system_error(err, "graph start error");
+      co_return std::unexpected("graph start error: " + err.message());
     }
     co_return 0;
   });
@@ -104,11 +105,12 @@ void GraphAttach(lua_State* L) {
   }
   auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
 
-  interface.Schedule([graph, epNode, target = std::move(target)](this auto self, lua_State* /*L*/,
-                                                                 int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+  interface.ScheduleResult([graph, epNode, target = std::move(target)](
+                               this auto self, lua_State* /*L*/,
+                               int /*nres*/) -> Omni::Fiber::Coroutine<std::expected<int, std::string>> {
     ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
     if (err) {
-      throw std::system_error(err, "graph attach error");
+      co_return std::unexpected("graph attach error: " + err.message());
     }
     co_return 0;
   });
@@ -119,10 +121,11 @@ void GraphDetach(lua_State* L) {
   auto& epNode = *LuaEndpointNode::Get(L, 2);
   auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
 
-  interface.Schedule([graph, epNode](this auto self, lua_State* /*L*/, int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+  interface.ScheduleResult([graph, epNode](this auto self, lua_State* /*L*/,
+                                           int /*nres*/) -> Omni::Fiber::Coroutine<std::expected<int, std::string>> {
     ErrorCode err = co_await graph->DetachEndpoint(epNode);
     if (err) {
-      throw std::system_error(err, "graph detach error");
+      co_return std::unexpected("graph detach error: " + err.message());
     }
     co_return 0;
   });
@@ -134,11 +137,12 @@ void GraphReplaceEndpoint(lua_State* L) {
   auto newEp = CheckLuaEndpoint(L, 3);
   auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
 
-  interface.Schedule([graph, epNode, newEp = std::move(newEp)](this auto self, lua_State* /*L*/,
-                                                               int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+  interface.ScheduleResult([graph, epNode, newEp = std::move(newEp)](
+                               this auto self, lua_State* /*L*/,
+                               int /*nres*/) -> Omni::Fiber::Coroutine<std::expected<int, std::string>> {
     ErrorCode err = co_await graph->ReplaceEndpoint(epNode, newEp);
     if (err) {
-      throw std::system_error(err, "graph replace_endpoint error");
+      co_return std::unexpected("graph replace_endpoint error: " + err.message());
     }
     co_return 0;
   });

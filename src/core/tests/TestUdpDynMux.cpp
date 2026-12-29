@@ -10,6 +10,9 @@
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
 #include "EndpointUdpDynMux.hpp"
+#include "PipelineGraph.hpp"
+#include "EndpointUdp.hpp"
+#include "EndpointNode.hpp"
 #include "EndpointUdpDynMuxProtocol.hpp"
 #include "Fiber.hpp"
 #include "GetCurrentOmniFiber.hpp"
@@ -1235,4 +1238,142 @@ TEST(UdpDynMuxTest, MalformedZeroIdsAndMismatchedAckIgnored) {
 
   RunEventLoop(io);
   EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpDynMuxTest, ChannelWriteBatchRejectsShortHeadroomBeforeMutationAndSendsValidBatch) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+  bool passed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto srv = std::make_shared<UdpDynMux>(io.get_executor());
+    auto cli = std::make_shared<UdpDynMux>(io.get_executor());
+    EXPECT_FALSE(co_await srv->Start());
+    EXPECT_FALSE(co_await cli->Start());
+
+    UdpDynMux::PskType psk{};
+    psk.fill(0x5A);
+    UdpDynMux::ChannelNotificationTarget srvTarget;
+    UdpDynMux::ChannelNotificationTarget cliTarget;
+    auto srvCh = co_await srv->CreateChannel(psk, srvTarget);
+    auto cliCh = co_await cli->CreateChannel(psk, cliTarget,
+                                             std::make_shared<ResolverStaticEndpoint>(srv->LocalEndpoint()));
+
+    boost::asio::steady_timer timer(io.get_executor());
+    for (int i = 0; i < 60 && cliCh->GetChannelState() != UdpDynMux::Channel::State::kRunning; ++i) {
+      timer.expires_after(std::chrono::milliseconds(5));
+      co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+    EXPECT_EQ(cliCh->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+    if (cliCh->GetChannelState() != UdpDynMux::Channel::State::kRunning) {
+      co_await cli->Stop();
+      co_await srv->Stop();
+      co_return;
+    }
+
+    std::vector<Packet> badBatch;
+    badBatch.emplace_back(10, 4);
+    badBatch.emplace_back(10, 1);
+    std::fill(badBatch[0].Data().begin(), badBatch[0].Data().end(), 0x11);
+    std::fill(badBatch[1].Data().begin(), badBatch[1].Data().end(), 0x22);
+
+    Cancel cancel;
+    std::size_t written = 99;
+    EXPECT_EQ(co_await cliCh->WriteBatch(badBatch, written, cancel), Error(AppErrorCategory::kInvalidPacketReserved));
+    EXPECT_EQ(written, 0U);
+    EXPECT_EQ(badBatch[0].FrontSpace(), 4U);
+    EXPECT_EQ(badBatch[0].DataSize(), 10U);
+    EXPECT_EQ(badBatch[1].FrontSpace(), 1U);
+    EXPECT_EQ(badBatch[1].DataSize(), 10U);
+
+    std::vector<Packet> goodBatch;
+    for (uint8_t i = 0; i < 3; ++i) {
+      Packet p(12, 2);
+      std::fill(p.Data().begin(), p.Data().end(), static_cast<uint8_t>(0x40 + i));
+      goodBatch.push_back(std::move(p));
+    }
+    EXPECT_FALSE(co_await cliCh->WriteBatch(goodBatch, written, cancel));
+    EXPECT_EQ(written, 3U);
+
+    for (uint8_t i = 0; i < 3; ++i) {
+      Packet rx;
+      EXPECT_FALSE(co_await srvCh->Read(rx, cancel));
+      EXPECT_EQ(rx.DataSize(), 12U);
+      EXPECT_EQ(rx.Data()[0], static_cast<uint8_t>(0x40 + i));
+    }
+
+    EXPECT_FALSE(co_await cli->Stop());
+    EXPECT_FALSE(co_await srv->Stop());
+    passed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(passed);
+}
+
+TEST(UdpDynMuxTest, UdpToUdpDynMuxNegotiatesAndPreservesReadHeadroom) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+  bool passed = false;
+
+  manager.SpawnRoot("udp_to_dynmux_hr", [&]() -> Omni::Fiber::Coroutine<void> {
+    TestTarget cliTarget;
+    TestTarget srvTarget;
+    auto rawSender = std::make_shared<Udp>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto rawRelay = std::make_shared<Udp>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto muxCli = std::make_shared<UdpDynMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto muxSrv = std::make_shared<UdpDynMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    EXPECT_FALSE(co_await rawSender->Start());
+    EXPECT_FALSE(co_await rawRelay->Start());
+    EXPECT_FALSE(co_await muxCli->Start());
+    EXPECT_FALSE(co_await muxSrv->Start());
+
+    UdpDynMux::PskType psk{};
+    psk.fill(0x5A);
+    auto srvCh = co_await muxSrv->CreateChannel(psk, srvTarget);
+    auto cliCh = co_await muxCli->CreateChannel(psk, cliTarget, std::make_shared<ResolverStaticEndpoint>(muxSrv->LocalEndpoint()));
+    auto senderCh = co_await rawSender->CreateChannel(rawRelay->LocalEndpoint());
+    auto relayCh = co_await rawRelay->CreateChannel(rawSender->LocalEndpoint());
+
+    boost::asio::steady_timer timer(io.get_executor());
+    for (int i = 0; i < 40 && cliCh->GetChannelState() != UdpDynMux::Channel::State::kRunning; ++i) {
+      timer.expires_after(std::chrono::milliseconds(5));
+      co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+    EXPECT_EQ(cliCh->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+
+    // Push a packet into rawRelay BEFORE attaching PipelineGraph (tests出队 pad fallback too!).
+    Cancel cancel;
+    Packet pre(5);
+    std::string msg = "hello";
+    std::ranges::copy(msg, pre.Data().begin());
+    EXPECT_FALSE(co_await senderCh->Write(pre, cancel));
+    timer.expires_after(std::chrono::milliseconds(10));
+    co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+
+    auto graph = std::make_shared<PipelineGraph>("UdpToDynMuxGraph");
+    EXPECT_FALSE(co_await graph->Start());
+    auto relayNode = std::make_shared<EndpointNode>(relayCh, "relay");
+    auto muxCliNode = std::make_shared<EndpointNode>(cliCh, "muxCli");
+    EXPECT_FALSE(co_await graph->AttachEndpoint(relayNode, muxCliNode->GetOutputSink()));
+    EXPECT_EQ(relayNode->GetReadHeadroom(), sizeof(uint16_t));
+
+    Packet rx;
+    EXPECT_FALSE(co_await srvCh->Read(rx, cancel));
+    EXPECT_EQ(std::string(rx.Data().begin(), rx.Data().end()), msg);
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await rawSender->Stop());
+    EXPECT_FALSE(co_await rawRelay->Stop());
+    EXPECT_FALSE(co_await muxCli->Stop());
+    EXPECT_FALSE(co_await muxSrv->Stop());
+    passed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(passed);
 }

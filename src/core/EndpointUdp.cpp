@@ -1,4 +1,5 @@
 #include "EndpointUdp.hpp"
+#include <algorithm>
 
 #include <cassert>
 #include <expected>
@@ -18,6 +19,8 @@
 #include "ErrorCode.hpp"
 #include "GetCurrentOmniFiber.hpp"
 #include "RemoteCall.hpp"
+#include "UdpBatchRecv.hpp"
+#include "UdpBatchSend.hpp"
 #include "ResolverStaticEndpoint.hpp"
 #include "Select.hpp"
 #include "SelectPair.hpp"
@@ -127,14 +130,16 @@ auto Udp::RemoveChannel(const boost::asio::ip::udp::endpoint& peer) -> Omni::Fib
 }
 
 auto Udp::ReadLoop() -> Omni::Fiber::Coroutine<void> {
-  while (!_Service.value()._Stop.IsTriggered()) {
-    Packet p;
-    boost::asio::ip::udp::endpoint peer;
+  constexpr std::size_t kRecvBatchSize = 32;
+  std::vector<Packet> packets(kRecvBatchSize);
+  std::vector<boost::asio::ip::udp::endpoint> peers(kRecvBatchSize);
 
-    auto [err, bytes_transferred] =
-        co_await _Socket.async_receive_from(boost::asio::mutable_buffer(p), peer, _Service.value()._Stop.AsioSlot()());
+  while (!_Service.value()._Stop.IsTriggered()) {
+    std::size_t packetsRead = 0;
+    const auto headroom = _ReadHeadroom.load(std::memory_order_relaxed);
+    auto err = co_await UdpRecvBatch(_Socket, packets, peers, headroom, packetsRead, _Service.value()._Stop);
     if (err) {
-      if (err == boost::asio::error::operation_aborted) {
+      if (err == std::errc::operation_canceled || _Service.value()._Stop.IsTriggered()) {
         BOOST_LOG_TRIVIAL(info) << "udp(" << this << ") read loop cancelled";
       } else {
         BOOST_LOG_TRIVIAL(error) << "udp(" << this << ") read error: " << err.message();
@@ -150,15 +155,16 @@ auto Udp::ReadLoop() -> Omni::Fiber::Coroutine<void> {
       break;
     }
 
-    p._Length = bytes_transferred;
-    auto it = _Channels.find(peer);
-    if (it != _Channels.end()) {
-      auto result = co_await it->second->Send(std::move(p));
-      if (!result.has_value()) {
-        BOOST_LOG_TRIVIAL(error) << it->second->GetName() << " send failed.";
+    for (std::size_t i = 0; i < packetsRead; ++i) {
+      auto it = _Channels.find(peers[i]);
+      if (it != _Channels.end()) {
+        auto result = co_await it->second->Send(std::move(packets[i]));
+        if (!result.has_value()) {
+          BOOST_LOG_TRIVIAL(error) << it->second->GetName() << " send failed.";
+        }
+      } else {
+        BOOST_LOG_TRIVIAL(info) << "udp(" << this << ") packet from unknown peer: " << peers[i];
       }
-    } else {
-      BOOST_LOG_TRIVIAL(info) << "udp(" << this << ") packet from unknown peer: " << peer;
     }
   }
 }
@@ -171,6 +177,14 @@ auto Udp::WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel&
   auto [err, bytes_transferred] = co_await _Socket.async_send_to(boost::asio::const_buffer(p), peer, c.AsioSlot()());
   assert(err || bytes_transferred == p._Length);
   co_return err;
+}
+
+auto Udp::WriteBatchTo(boost::asio::ip::udp::endpoint const& peer, std::span<Packet> packets,
+                       std::size_t& packetsWritten, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await UdpSendBatch(_Socket, peer, packets, packetsWritten, c,
+                                  [this, &peer](Packet& pkt, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+                                    co_return co_await WriteTo(peer, pkt, cancel);
+                                  });
 }
 
 // ==================== UdpChannel ====================
@@ -191,6 +205,13 @@ auto Udp::UdpChannel::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
+void Udp::UdpChannel::SetReadHeadroom(std::size_t headroom) {
+  auto current = _ReadHeadroom.load(std::memory_order_relaxed);
+  while (headroom > current && !_ReadHeadroom.compare_exchange_weak(current, headroom, std::memory_order_relaxed)) {
+  }
+  _Parent.BumpReadHeadroom(_ReadHeadroom.load(std::memory_order_relaxed));
+}
+
 auto Udp::UdpChannel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
   auto [stopResult, pipeResult] =
       co_await Omni::Fiber::Select(Omni::Fiber::SelectPair(c.GetFiberCancelEvent(), [] -> void {}),
@@ -198,7 +219,19 @@ auto Udp::UdpChannel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<Error
                                      if (data.has_value()) {
                                        auto& inner = data.value();
                                        if (inner.has_value()) {
-                                         p = std::move(inner.value());
+                                         auto& src = inner.value();
+                                         const std::size_t need =
+                                             std::max(p._Offset, _ReadHeadroom.load(std::memory_order_relaxed));
+                                         if (src._Offset < need) {
+                                           Packet padded(src._Length, need);
+                                           std::ranges::copy(src.Data(), padded.Data().begin());
+                                           if (src.HasMark()) {
+                                             padded.SetMark(src._Mark);
+                                           }
+                                           p = std::move(padded);
+                                         } else {
+                                           p = std::move(src);
+                                         }
                                          return ErrorCode{};
                                        } else {
                                          return inner.error();
@@ -220,6 +253,11 @@ auto Udp::UdpChannel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<Error
 
 auto Udp::UdpChannel::Write(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return co_await _Parent.WriteTo(_Peer, p, c);
+}
+
+auto Udp::UdpChannel::WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await _Parent.WriteBatchTo(_Peer, packets, packetsWritten, cancel);
 }
 
 } // namespace gh

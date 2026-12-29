@@ -1,9 +1,12 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <cstddef>
 #include <memory>
+#include <span>
 #include <optional>
 #include <random>
 
@@ -91,9 +94,17 @@ public:
   auto RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(boost::asio::ip::udp::endpoint peer, Packet& packet, Cancel& cancel)
       -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto WriteBatchTo(boost::asio::ip::udp::endpoint peer, std::span<Packet> packets,
+                    std::size_t& packetsWritten, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
 
   auto GetName() const -> std::string override;
+  void BumpReadHeadroom(std::size_t required) {
+    auto current = _ReadHeadroom.load(std::memory_order_relaxed);
+    while (required > current &&
+           !_ReadHeadroom.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
+    }
+  }
 
 protected:
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
@@ -131,6 +142,7 @@ private:
   std::map<boost::asio::ip::udp::endpoint, std::chrono::steady_clock::time_point> _LastErrorSent;
 
   std::mt19937 _Prng;
+  std::atomic<std::size_t> _ReadHeadroom{0};
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
 };
 
@@ -161,8 +173,11 @@ public:
   auto GetChannelState() const -> State { return _State; }
 
   [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint16_t); }
+  void SetReadHeadroom(std::size_t headroom) override;
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 private:
   UdpDynMux& _Parent;
@@ -178,6 +193,7 @@ private:
   std::chrono::steady_clock::time_point _LastPingSentTime;
   std::chrono::steady_clock::time_point _NextKeepaliveSilentTime;
   std::chrono::steady_clock::time_point _NextKeepaliveTime;
+  std::atomic<std::size_t> _ReadHeadroom{0};
   Omni::Fiber::Pipe<Packet> _DataPacket;
   Omni::Fiber::Pipe<std::tuple<boost::asio::ip::udp::endpoint, Packet>> _ControlPacket;
   std::chrono::milliseconds _RoundTripTime{0};
