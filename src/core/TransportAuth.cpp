@@ -9,6 +9,9 @@
 #include <mutex>
 #include <random>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace gh {
 
@@ -192,6 +195,61 @@ auto HmacSha256(std::span<const uint8_t> key, std::initializer_list<std::span<co
   outer.Update(opad);
   outer.Update(innerDigest);
   return outer.Finalize();
+}
+
+auto ParseTransportCipher(std::string_view text) -> TransportCipher {
+  if (text.empty() || text == "none" || text == "plain") {
+    return TransportCipher::kNone;
+  }
+  if (text == "chacha20-poly1305" || text == "chacha20_poly1305" || text == "chacha20") {
+    return TransportCipher::kChaCha20Poly1305;
+  }
+  throw std::invalid_argument("unknown transport cipher '" + std::string(text) + "'");
+}
+
+auto ConstantTimeEqual(std::span<const uint8_t> lhs, std::span<const uint8_t> rhs) noexcept -> bool {
+  return ConstantTimeEqualSpan(lhs, rhs);
+}
+
+void SecureZeroMemorySpan(std::span<uint8_t> sensitive) noexcept {
+  volatile uint8_t* ptr = sensitive.data();
+  for (std::size_t idx = 0; idx < sensitive.size(); ++idx) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    ptr[idx] = 0U;
+  }
+}
+
+void HkdfSha256(std::span<const uint8_t> ikm, std::span<const uint8_t> salt, std::string_view info,
+                std::span<uint8_t> okm) {
+  if (okm.empty()) {
+    return;
+  }
+  if (okm.size() > 255U * kSha256DigestSize) {
+    throw std::invalid_argument("HkdfSha256: output length exceeds RFC 5869 limit");
+  }
+  static constexpr std::array<uint8_t, kSha256DigestSize> kZeroSalt{};
+  const std::span<const uint8_t> effectiveSalt = salt.empty() ? std::span<const uint8_t>(kZeroSalt) : salt;
+  auto prk = HmacSha256(effectiveSalt, {ikm});
+
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  const std::span<const uint8_t> infoBytes(reinterpret_cast<const uint8_t*>(info.data()), info.size());
+  std::array<uint8_t, kSha256DigestSize> prevT{};
+  std::size_t generated = 0;
+  uint8_t blockIndex = 1;
+
+  while (generated < okm.size()) {
+    const std::span<const uint8_t> prevSpan =
+        (blockIndex == 1U) ? std::span<const uint8_t>{} : std::span<const uint8_t>(prevT);
+    const std::array<uint8_t, 1> counterByte = {blockIndex};
+    prevT = HmacSha256(prk, {prevSpan, infoBytes, counterByte});
+    const std::size_t take = std::min<std::size_t>(kSha256DigestSize, okm.size() - generated);
+    std::ranges::copy(std::span<const uint8_t>(prevT).first(take), okm.subspan(generated, take).begin());
+    generated += take;
+    ++blockIndex;
+  }
+
+  SecureZeroMemorySpan(prk);
+  SecureZeroMemorySpan(prevT);
 }
 
 auto ConstantTimeEqual32(std::span<const uint8_t, kSha256DigestSize> lhs,

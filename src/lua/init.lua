@@ -16,7 +16,7 @@ function hole.chain(filter, target, opts)
     return target
   end
   local name = opts.name or "filter"
-  return hole.filter_node(name, filter, target)
+  return hole.filter_node(name, filter, target, opts.reverse == true)
 end
 
 local graph_methods = hole._graph_methods
@@ -47,6 +47,7 @@ if graph_methods then
     })
     local target_ba = hole.chain(opts.filter, node_a, {
       name = opts.filter_name_ba or (node_b:name() .. "->" .. node_a:name()),
+      reverse = true,
     })
 
     self:attach(node_a, target_ab)
