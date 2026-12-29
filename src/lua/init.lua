@@ -78,25 +78,44 @@ if graph_methods then
     local inner_node = ensure_endpoint_node(inner, opts.name_inner)
     local outer_node = ensure_endpoint_node(outer, opts.name_outer)
 
-    local enc_target = hole.chain(opts.filter, outer_node, {
-      name = opts.filter_name_out or (inner_node:name() .. "->fec-out-filter"),
-      reverse = false,
-    })
-    local fec_enc = hole.fec_encode_node(
-      opts.encode_name or (inner_node:name() .. "->fec-enc"),
-      session,
-      enc_target
-    )
+    local use_batch = (opts.filter == nil)
+    local fec_enc
+    local fec_dec
+    local dec_entry
 
-    local fec_dec = hole.fec_decode_node(
-      opts.decode_name or (outer_node:name() .. "->fec-dec"),
-      session,
-      inner_node
-    )
-    local dec_entry = hole.chain(opts.filter, fec_dec, {
-      name = opts.filter_name_in or (outer_node:name() .. "->fec-in-filter"),
-      reverse = true,
-    })
+    if use_batch then
+      fec_enc = hole.fec_encode_node(
+        opts.encode_name or (inner_node:name() .. "->fec-enc"),
+        session
+      )
+      fec_enc:set_batch_output(outer_node)
+
+      fec_dec = hole.fec_decode_node(
+        opts.decode_name or (outer_node:name() .. "->fec-dec"),
+        session
+      )
+      fec_dec:set_batch_output(inner_node)
+    else
+      local enc_target = hole.chain(opts.filter, outer_node, {
+        name = opts.filter_name_out or (inner_node:name() .. "->fec-out-filter"),
+        reverse = false,
+      })
+      fec_enc = hole.fec_encode_node(
+        opts.encode_name or (inner_node:name() .. "->fec-enc"),
+        session,
+        enc_target
+      )
+
+      fec_dec = hole.fec_decode_node(
+        opts.decode_name or (outer_node:name() .. "->fec-dec"),
+        session,
+        inner_node
+      )
+      dec_entry = hole.chain(opts.filter, fec_dec, {
+        name = opts.filter_name_in or (outer_node:name() .. "->fec-in-filter"),
+        reverse = true,
+      })
+    end
 
     local attached_workers = {}
     local attached_eps = {}
@@ -128,10 +147,17 @@ if graph_methods then
         self:attach_worker(stats_worker)
         attached_workers[#attached_workers + 1] = stats_worker
       end
-      self:attach(inner_node, fec_enc)
-      attached_eps[#attached_eps + 1] = inner_node
-      self:attach(outer_node, dec_entry)
-      attached_eps[#attached_eps + 1] = outer_node
+      if use_batch then
+        self:attach_batch(inner_node, fec_enc)
+        attached_eps[#attached_eps + 1] = inner_node
+        self:attach_batch(outer_node, fec_dec)
+        attached_eps[#attached_eps + 1] = outer_node
+      else
+        self:attach(inner_node, fec_enc)
+        attached_eps[#attached_eps + 1] = inner_node
+        self:attach(outer_node, dec_entry)
+        attached_eps[#attached_eps + 1] = outer_node
+      end
     end)
     if not ok then
       rollback()

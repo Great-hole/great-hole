@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -62,6 +63,19 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSi
     return (*epNode)->GetOutputSink();
   }
   throw std::runtime_error("expected Packet pipeline node or endpoint node");
+}
+
+auto CheckLuaPipelineBatchNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<std::span<Packet>>> {
+  if (auto* fecEnc = LuaFecEncodeNode::TryGet(L, index)) {
+    return *fecEnc;
+  }
+  if (auto* fecDec = LuaFecDecodeNode::TryGet(L, index)) {
+    return *fecDec;
+  }
+  if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
+    return (*epNode)->GetBatchOutputSink();
+  }
+  throw std::runtime_error("expected batch pipeline node or endpoint node");
 }
 
 auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode> {
@@ -133,6 +147,25 @@ void GraphAttach(lua_State* L) {
     ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
     if (err) {
       throw std::system_error(err, "graph attach error");
+    }
+    co_return 0;
+  });
+}
+
+void GraphAttachBatch(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& epNode = *LuaEndpointNode::Get(L, 2);
+  std::shared_ptr<PipelineSink<std::span<Packet>>> target;
+  if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+    target = CheckLuaPipelineBatchNode(L, 3);
+  }
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, epNode, target = std::move(target)](this auto self, lua_State* /*L*/,
+                                                                 int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
+    if (err) {
+      throw std::system_error(err, "graph attach_batch error");
     }
     co_return 0;
   });
@@ -215,6 +248,7 @@ const auto kGraphMethods = std::to_array<const struct luaL_Reg>({
     {.name = "start", .func = SafeYield<GraphStart>},
     {.name = "stop", .func = SafeYield<GraphStop>},
     {.name = "attach", .func = SafeYield<GraphAttach>},
+    {.name = "attach_batch", .func = SafeYield<GraphAttachBatch>},
     {.name = "detach", .func = SafeYield<GraphDetach>},
     {.name = "attach_worker", .func = SafeYield<GraphAttachWorker>},
     {.name = "detach_worker", .func = SafeYield<GraphDetachWorker>},

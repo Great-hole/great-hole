@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -285,9 +287,9 @@ TEST(FecPipelineGraphTest, BidirectionalRecoveryUnderBurstLossWithXorAndGraphSna
     EXPECT_FALSE(co_await graph->AttachWorker(fecEncB));
     EXPECT_FALSE(co_await graph->AttachWorker(fecDecB));
 
-    EXPECT_FALSE(co_await graph->AttachEndpoint(innerNodeA, fecEncA));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(innerNodeA, std::static_pointer_cast<PipelineSink<Packet>>(fecEncA)));
     EXPECT_FALSE(co_await graph->AttachEndpoint(outerNodeA, inFilterA));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(innerNodeB, fecEncB));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(innerNodeB, std::static_pointer_cast<PipelineSink<Packet>>(fecEncB)));
     EXPECT_FALSE(co_await graph->AttachEndpoint(outerNodeB, inFilterB));
 
     const auto snap = graph->GetSnapshot();
@@ -406,8 +408,8 @@ TEST(FecPipelineGraphTest, PartialBatchTimeoutFlushAndReorderHoldbackReleaseViaT
     EXPECT_FALSE(co_await graph->Start());
     EXPECT_FALSE(co_await graph->AttachWorker(fecEnc));
     EXPECT_FALSE(co_await graph->AttachWorker(fecDec));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(srcNode, fecEnc));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(rxWireNode, fecDec));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(srcNode, std::static_pointer_cast<PipelineSink<Packet>>(fecEnc)));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(rxWireNode, std::static_pointer_cast<PipelineSink<Packet>>(fecDec)));
 
     std::vector<Bytes> expected;
     expected.reserve(4);
@@ -479,6 +481,201 @@ auto main(int argc, char* argv[]) -> int {
   return status;
 }
 
+TEST(FecPipelineGraphTest, PushBatchRecoversLostPacketsIdenticallyToSinglePush) {
+  boost::asio::io_context ioCtx;
+  Omni::Fiber::AsioExecutor executor(ioCtx.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  class CaptureSink final : public PipelineNodeBase,
+                            public PipelineSink<Packet>,
+                            public PipelineSink<std::span<Packet>> {
+  public:
+    explicit CaptureSink(std::string name) : _Name(std::move(name)) {}
+    [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+    auto Push(Packet& pkt, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      auto span = pkt.Data();
+      Frames.emplace_back(span.begin(), span.end());
+      ++SingleCalls;
+      co_return ErrorCode{};
+    }
+    auto Push(std::span<Packet>& packets, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      ++BatchCalls;
+      for (auto& pkt : packets) {
+        auto span = pkt.Data();
+        Frames.emplace_back(span.begin(), span.end());
+      }
+      co_return ErrorCode{};
+    }
+    std::string _Name;
+    std::vector<Bytes> Frames;
+    std::size_t SingleCalls = 0;
+    std::size_t BatchCalls = 0;
+  };
+
+  bool testPassed = false;
+  manager.SpawnRoot("fec_push_batch_test", [&]() -> Omni::Fiber::Coroutine<void> {
+    FecConfig cfg{};
+    cfg.SymbolSize = 600;
+    cfg.MaxBatch = 4;
+    cfg.Overhead = 0.50F;
+    cfg.MaxOverhead = 0.50F;
+    cfg.TimeoutMs = 50;
+    cfg.ReorderHoldMs = 0;
+    cfg.PingIntervalMs = 0;
+    cfg.FeedbackTimeoutMs = 0;
+
+    auto encSession = std::make_shared<FecSession>(cfg);
+    auto decSession = std::make_shared<FecSession>(cfg);
+    auto wireSink = std::make_shared<CaptureSink>("wire_sink");
+    auto appSink = std::make_shared<CaptureSink>("app_sink");
+
+    auto fecEnc = std::make_shared<FecEncodeNode>("fec_enc", encSession, ioCtx.get_executor());
+    fecEnc->SetBatchOutput(wireSink);
+    auto fecDec = std::make_shared<FecDecodeNode>("fec_dec", decSession, ioCtx.get_executor());
+    fecDec->SetBatchOutput(appSink);
+
+    Cancel cancel;
+    std::vector<Bytes> expected;
+    std::vector<Packet> inBatch;
+    for (uint32_t idx = 0; idx < 4; ++idx) {
+      expected.push_back(MakePayload(400, 900U + idx));
+      inBatch.push_back(MakePacket(expected.back()));
+    }
+    std::span<Packet> inSpan{inBatch};
+    EXPECT_FALSE(co_await fecEnc->Push(inSpan, cancel));
+    EXPECT_EQ(wireSink->BatchCalls, 1U);
+    EXPECT_EQ(wireSink->Frames.size(), 4U);
+
+    auto encCodec = FecCodec::Create(cfg, true, std::make_shared<FecSession>(cfg));
+    std::vector<Packet> directWire;
+    for (uint32_t idx = 0; idx < 4; ++idx) {
+      encCodec->OnPacket(MakePacket(expected[idx]), directWire);
+    }
+    for (int step = 0; step < 5; ++step) {
+      encCodec->Tick(directWire, std::chrono::steady_clock::now() + std::chrono::milliseconds(step * 5));
+    }
+    EXPECT_GT(directWire.size(), 4U);
+    if (directWire.size() <= 4U) {
+      co_return;
+    }
+
+    std::vector<Packet> rxBatch;
+    for (std::size_t idx = 0; idx < directWire.size(); ++idx) {
+      if (idx == 1U) {
+        continue;
+      }
+      rxBatch.push_back(std::move(directWire[idx]));
+    }
+    std::span<Packet> rxSpan{rxBatch};
+    EXPECT_FALSE(co_await fecDec->Push(rxSpan, cancel));
+    EXPECT_EQ(appSink->Frames.size(), 4U);
+    EXPECT_EQ(decSession->Snapshot().RecoverRestoredPackets, 1U);
+    for (const auto& exp : expected) {
+      EXPECT_NE(std::ranges::find(appSink->Frames, exp), appSink->Frames.end());
+    }
+    testPassed = true;
+  });
+
+  ioCtx.run();
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(FecPipelineGraphTest, TypedBatchEndpointAndFecGraphNegotiateHeadroom) {
+  class HeadroomBatchEndpoint final : public Endpoint {
+  public:
+    HeadroomBatchEndpoint(std::string name, std::size_t requiredHeadroom)
+        : _Name(std::move(name)), _RequiredHeadroom(requiredHeadroom) {}
+    [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+    [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return _RequiredHeadroom; }
+    auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+    auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override {
+      co_await _PipelineUsageCounter.WaitPipeline();
+      co_return ErrorCode{};
+    }
+    auto Read(Packet& /*packet*/, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      (void)co_await Omni::Fiber::Select(Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), []() -> void {}));
+      co_return Error(AppErrorCategory::kEndOfStream);
+    }
+    auto Write(Packet& pkt, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      ++ObservedCount;
+      MinFrontSpace = std::min(MinFrontSpace, pkt.FrontSpace());
+      co_return ErrorCode{};
+    }
+    auto WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& /*cancel*/)
+        -> Omni::Fiber::Coroutine<ErrorCode> override {
+      ++WriteBatchCalls;
+      for (const auto& pkt : packets) {
+        ++ObservedCount;
+        MinFrontSpace = std::min(MinFrontSpace, pkt.FrontSpace());
+      }
+      packetsWritten = packets.size();
+      co_return ErrorCode{};
+    }
+    std::size_t WriteBatchCalls = 0;
+    std::size_t ObservedCount = 0;
+    std::size_t MinFrontSpace = std::numeric_limits<std::size_t>::max();
+
+  private:
+    std::string _Name;
+    std::size_t _RequiredHeadroom;
+  };
+
+  boost::asio::io_context ioCtx;
+  Omni::Fiber::AsioExecutor executor(ioCtx.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("fec_typed_batch_headroom", [&]() -> Omni::Fiber::Coroutine<void> {
+    FecConfig cfg{};
+    cfg.SymbolSize = 600;
+    cfg.MaxBatch = 4;
+    cfg.PingIntervalMs = 0;
+    cfg.FeedbackTimeoutMs = 0;
+    auto session = std::make_shared<FecSession>(cfg);
+
+    auto innerEp = std::make_shared<HeadroomBatchEndpoint>("inner_ep", 0U);
+    auto outerEp = std::make_shared<HeadroomBatchEndpoint>("outer_ep", 6U);
+    EXPECT_FALSE(co_await innerEp->Start());
+    EXPECT_FALSE(co_await outerEp->Start());
+
+    auto innerNode = std::make_shared<EndpointNode>(innerEp, "inner_node");
+    auto outerNode = std::make_shared<EndpointNode>(outerEp, "outer_node");
+
+    auto enc = std::make_shared<FecEncodeNode>("fec_enc_batch_hr", session, ioCtx.get_executor());
+    enc->SetBatchOutput(outerNode->GetBatchOutputSink());
+
+    auto graph = std::make_shared<PipelineGraph>("fec_batch_headroom_graph");
+    EXPECT_FALSE(co_await graph->Start());
+    EXPECT_FALSE(co_await graph->AttachWorker(enc));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(
+        innerNode, std::static_pointer_cast<PipelineSink<std::span<Packet>>>(enc)));
+
+    EXPECT_EQ(innerNode->GetReadHeadroom(), 0U);
+    EXPECT_EQ(enc->GetOutHeadroom(), 6U);
+
+    Cancel cancel;
+    std::vector<Packet> inBatch;
+    for (uint32_t idx = 0; idx < 3; ++idx) {
+      inBatch.push_back(MakePacket(MakePayload(120, 77U + idx)));
+    }
+    std::span<Packet> inSpan{inBatch};
+    EXPECT_FALSE(co_await enc->Push(inSpan, cancel));
+    EXPECT_EQ(outerEp->WriteBatchCalls, 1U);
+    EXPECT_EQ(outerEp->ObservedCount, 3U);
+    EXPECT_GE(outerEp->MinFrontSpace, 6U);
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await innerEp->Stop());
+    EXPECT_FALSE(co_await outerEp->Stop());
+    passed = true;
+    co_return;
+  });
+
+  ioCtx.restart();
+  ioCtx.run();
+  EXPECT_TRUE(passed);
+}
+
 TEST(FecPipelineGraphTest, OutputConstraintNegotiatesEmittedPacketHeadroom) {
   class HeadroomCheckSink final : public PipelineNodeBase, public PipelineSink<Packet> {
   public:
@@ -518,7 +715,7 @@ TEST(FecPipelineGraphTest, OutputConstraintNegotiatesEmittedPacketHeadroom) {
     auto graph = std::make_shared<PipelineGraph>("fec_headroom_graph");
     EXPECT_FALSE(co_await graph->Start());
     EXPECT_FALSE(co_await graph->AttachWorker(enc));
-    EXPECT_FALSE(co_await graph->AttachEndpoint(srcNode, enc));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(srcNode, std::static_pointer_cast<PipelineSink<Packet>>(enc)));
 
     // FEC constructs fresh output packets, so upstream srcNode headroom stays 0 while enc output headroom becomes 6.
     EXPECT_EQ(srcNode->GetReadHeadroom(), 0U);

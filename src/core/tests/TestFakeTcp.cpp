@@ -926,6 +926,183 @@ TEST(FakeTcpTest, ConcurrentMultiConnMicroBurstStripingDistributesWithinSingleRt
   EXPECT_TRUE(passed);
 }
 
+TEST(FakeTcpTest, CarrierReadBatchCoalescesSackAcksAndChannelBatchRoundTrips) {
+  class BatchCarrier final : public Endpoint {
+  public:
+    explicit BatchCarrier(std::string name) : _Name(std::move(name)) {}
+    [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+    auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+    auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override {
+      co_await _PipelineUsageCounter.WaitPipeline();
+      co_return ErrorCode{};
+    }
+    void EnqueueBatch(std::vector<std::vector<uint8_t>> pkts) {
+      for (auto& raw : pkts) {
+        Packet p(raw.size());
+        std::ranges::copy(raw, p.Data().begin());
+        _InQueue.push_back(std::move(p));
+      }
+      if (_Waiter) {
+        auto w = std::exchange(_Waiter, nullptr);
+        w->Fire();
+      }
+    }
+    auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      std::size_t n = 0;
+      std::array<Packet, 1> one{Packet{}};
+      auto err = co_await ReadBatch(one, n, cancel);
+      if (!err && n == 1U) {
+        packet = std::move(one[0]);
+      }
+      co_return err;
+    }
+    auto ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
+        -> Omni::Fiber::Coroutine<ErrorCode> override {
+      packetsRead = 0;
+      while (_InQueue.empty()) {
+        if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+          co_return Error(AppErrorCategory::kEndOfStream);
+        }
+        auto w = std::make_shared<Omni::Fiber::Event<void>>();
+        _Waiter = w;
+        (void)co_await Omni::Fiber::Select(
+            Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), []() -> void {}),
+            Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), []() -> void {}),
+            Omni::Fiber::SelectPair(*w, []() -> void {}));
+        if (_Waiter == w) {
+          _Waiter.reset();
+        }
+      }
+      while (packetsRead < packets.size() && !_InQueue.empty()) {
+        packets[packetsRead] = std::move(_InQueue.front());
+        _InQueue.pop_front();
+        ++packetsRead;
+      }
+      co_return ErrorCode{};
+    }
+    auto Write(Packet& packet, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      auto d = packet.Data();
+      OutWire.emplace_back(d.begin(), d.end());
+      co_return ErrorCode{};
+    }
+    std::vector<std::vector<uint8_t>> OutWire;
+
+  private:
+    std::string _Name;
+    std::deque<Packet> _InQueue;
+    std::shared_ptr<Omni::Fiber::Event<void>> _Waiter;
+  };
+
+  boost::asio::io_context ioCtx;
+  Omni::Fiber::AsioExecutor executor(ioCtx.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  auto srvCarrier = std::make_shared<BatchCarrier>("srv_carrier");
+  FakeTcpConfig srvCfg{};
+  srvCfg.LocalIp = "198.51.100.1";
+  srvCfg.LocalPort = 8449;
+  FakeTcpConfig cliCfg{};
+  cliCfg.LocalIp = "198.51.100.2";
+
+  auto server = std::make_shared<FakeTcp>(ioCtx.get_executor(), srvCarrier, srvCfg);
+  auto client = std::make_shared<FakeTcp>(ioCtx.get_executor(), cliCfg);
+
+  std::vector<std::vector<uint8_t>> c2sCaptured;
+  client->SetVirtualWireSender([&](std::span<const uint8_t> raw) { c2sCaptured.emplace_back(raw.begin(), raw.end()); });
+
+  bool passed = false;
+  manager.SpawnRoot("fake_tcp_batch_coalesce", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    EXPECT_FALSE(co_await srvCarrier->Start());
+    EXPECT_FALSE(co_await server->Start());
+    EXPECT_FALSE(co_await client->Start());
+
+    std::vector<uint8_t> psk(32, 0x77U);
+    FakeTcpChannelConfig chCfg{};
+    chCfg.Conns = 1;
+    chCfg.MaxTxMbps = 500.0;
+    chCfg.MinTxMbps = 100.0;
+    auto srvCh = co_await server->CreateChannel(psk, chCfg);
+    const udp::endpoint targetEp(boost::asio::ip::make_address_v4("198.51.100.1"), 8449);
+    auto cliCh = co_await client->CreateChannel(psk, std::make_shared<ResolverStaticEndpoint>(targetEp), chCfg);
+
+    boost::asio::steady_timer timer(ioCtx);
+    auto pumpHandshake = [&]() -> Omni::Fiber::Coroutine<void> {
+      if (!c2sCaptured.empty()) {
+        srvCarrier->EnqueueBatch(std::exchange(c2sCaptured, {}));
+      }
+      timer.expires_after(std::chrono::milliseconds(2));
+      (void)co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+      auto out = std::exchange(srvCarrier->OutWire, {});
+      for (const auto& pkt : out) {
+        client->InjectVirtualWirePacket(pkt);
+      }
+    };
+
+    for (int step = 0; step < 30 && cliCh->GetStatsSnapshot().ReadyConns < 1U; ++step) {
+      co_await pumpHandshake();
+    }
+    EXPECT_EQ(cliCh->GetStatsSnapshot().ReadyConns, 1U);
+    srvCarrier->OutWire.clear();
+    c2sCaptured.clear();
+
+    Cancel cancelObj;
+    constexpr std::size_t kBatchCount = 17U;
+    std::vector<Packet> txBatch;
+    txBatch.reserve(kBatchCount);
+    for (std::size_t idx = 0; idx < kBatchCount; ++idx) {
+      Packet pkt(256U);
+      std::ranges::fill(pkt.Data(), static_cast<uint8_t>(idx + 1U));
+      FakeTcpWire::WriteU32BE(pkt.Data().first(4U), static_cast<uint32_t>(idx));
+      txBatch.push_back(std::move(pkt));
+    }
+    std::size_t written = 0;
+    EXPECT_FALSE(co_await cliCh->WriteBatch(txBatch, written, cancelObj));
+    EXPECT_EQ(written, kBatchCount);
+
+    std::vector<std::vector<uint8_t>> oooSegs;
+    for (const auto& raw : c2sCaptured) {
+      FakeTcpWire::ParsedTcpPacket parsed{};
+      if (FakeTcpWire::ParseIpv4TcpPacket(raw, parsed, true) && !parsed.Payload.empty()) {
+        oooSegs.push_back(raw);
+      }
+    }
+    EXPECT_EQ(oooSegs.size(), kBatchCount);
+    if (oooSegs.size() == kBatchCount) {
+      oooSegs.erase(oooSegs.begin());
+    }
+    const uint64_t sackAcksBefore = srvCh->GetStatsSnapshot().SackAcksSent;
+    srvCarrier->OutWire.clear();
+    srvCarrier->EnqueueBatch(std::move(oooSegs));
+
+    for (int step = 0; step < 10 && srvCh->GetStatsSnapshot().RxPackets < kBatchCount - 1U; ++step) {
+      timer.expires_after(std::chrono::milliseconds(2));
+      (void)co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+
+    EXPECT_EQ(srvCh->GetStatsSnapshot().RxPackets, kBatchCount - 1U);
+    EXPECT_EQ(srvCh->GetStatsSnapshot().SackAcksSent - sackAcksBefore, 1U);
+
+    std::vector<Packet> rxBatch(kBatchCount);
+    std::size_t rxCount = 0;
+    EXPECT_FALSE(co_await srvCh->ReadBatch(rxBatch, rxCount, cancelObj));
+    EXPECT_EQ(rxCount, kBatchCount - 1U);
+    for (std::size_t idx = 0; idx < rxCount; ++idx) {
+      EXPECT_EQ(rxBatch[idx].DataSize(), 256U);
+      EXPECT_EQ(FakeTcpWire::ReadU32BE(rxBatch[idx].Data().first(4U)), static_cast<uint32_t>(idx + 1U));
+    }
+
+    co_await client->Stop();
+    co_await server->Stop();
+    co_await srvCarrier->Stop();
+    co_await current.WaitAll();
+    passed = true;
+  });
+
+  ioCtx.run();
+  EXPECT_TRUE(passed);
+}
+
 } // namespace
 
 auto main(int argc, char* argv[]) -> int {

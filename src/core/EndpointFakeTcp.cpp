@@ -492,16 +492,39 @@ auto FakeTcp::CarrierReadLoop() -> Omni::Fiber::Coroutine<void> {
   };
   const ActiveCarrierGuard guard(*carrier);
 
+  constexpr std::size_t kCarrierReadBatchSize = 32;
+  std::vector<Packet> batch(kCarrierReadBatchSize);
+  std::size_t touchedSlots = 0;
+
   while (!_Service.value()._Stop.IsTriggered()) {
-    Packet pkt;
-    const ErrorCode readErr = co_await carrier->Read(pkt, _Service.value()._Stop);
+    for (std::size_t idx = 0; idx < touchedSlots; ++idx) {
+      if (batch[idx]._Data.size() < Packet::kCapacity) {
+        batch[idx] = Packet{};
+      } else {
+        batch[idx]._Offset = 0;
+        batch[idx]._Length = Packet::kCapacity;
+        batch[idx].SetMark(nullptr);
+      }
+    }
+    std::size_t packetsRead = 0;
+    const ErrorCode readErr = co_await carrier->ReadBatch(batch, packetsRead, _Service.value()._Stop);
+    touchedSlots = (packetsRead > 0U) ? packetsRead : 1U;
+
+    if (packetsRead > 0U) {
+      _DeferPureAck = (packetsRead > 1U);
+      for (std::size_t idx = 0; idx < packetsRead; ++idx) {
+        HandleIncomingWirePacket(batch[idx].Data());
+      }
+      _DeferPureAck = false;
+      FlushDeferredPureAcks();
+    }
+
     if (readErr) {
       if (readErr == Error(AppErrorCategory::kEndOfStream) || _Service.value()._Stop.IsTriggered()) {
         break;
       }
       continue;
     }
-    HandleIncomingWirePacket(pkt.Data());
   }
 }
 
@@ -2025,7 +2048,7 @@ void FakeTcp::Channel::OnConnTick(uint64_t nowMs) {
   DrainChannelTx(nowMs);
 }
 
-auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> bool {
+auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload, bool drainImmediately) -> bool {
   if (payload.empty()) {
     return true;
   }
@@ -2040,7 +2063,7 @@ auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> boo
   const auto flow = ClassifyTunnelPacket(payload);
   const std::size_t qCap = (flow.IsValidIp && flow.L4Proto == 17U) ? kMaxUdpTxQueuePkts : kMaxAppTxQueuePkts;
 
-  if (_AppTxQueue.empty() && !HasPendingRetx()) {
+  if (drainImmediately && _AppTxQueue.empty() && !HasPendingRetx()) {
     RefillTokens(TcpPoolProto::MonoNanos());
     std::array<ConnState*, 16> ready{};
     const std::size_t readyCnt = GatherReadyConns(ready);
@@ -2068,7 +2091,9 @@ auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> boo
   Packet queued = AcquirePacket(payload.size());
   std::memcpy(queued.Data().data(), payload.data(), payload.size());
   _AppTxQueue.push_back(std::move(queued));
-  DrainChannelTx(TcpPoolProto::MonoMillis());
+  if (drainImmediately) {
+    DrainChannelTx(TcpPoolProto::MonoMillis());
+  }
   return true;
 }
 
@@ -2076,7 +2101,21 @@ auto FakeTcp::Channel::Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Cor
   if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
-  EnqueueAppPacket(packet.Data());
+  EnqueueAppPacket(packet.Data(), true);
+  co_return ErrorCode{};
+}
+
+auto FakeTcp::Channel::WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  packetsWritten = 0;
+  if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  for (auto& packet : packets) {
+    EnqueueAppPacket(packet.Data(), false);
+    ++packetsWritten;
+  }
+  DrainChannelTx(TcpPoolProto::MonoMillis());
   co_return ErrorCode{};
 }
 
@@ -2143,6 +2182,38 @@ auto FakeTcp::Channel::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coro
   ReleasePacket(std::move(packet));
   packet = std::move(_RxQueue.front());
   _RxQueue.pop_front();
+  co_return ErrorCode{};
+}
+
+auto FakeTcp::Channel::ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  packetsRead = 0;
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+  while (_RxQueue.empty()) {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    if (!_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+      co_return Error(AppErrorCategory::kEndOfStream);
+    }
+    auto waiter = std::make_shared<Omni::Fiber::Event<void>>();
+    _RxWaiter = waiter;
+    (void)co_await Omni::Fiber::Select(
+        Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), []() -> void {}),
+        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), []() -> void {}),
+        Omni::Fiber::SelectPair(*waiter, []() -> void {}));
+    if (_RxWaiter == waiter) {
+      _RxWaiter.reset();
+    }
+  }
+  while (packetsRead < packets.size() && !_RxQueue.empty()) {
+    ReleasePacket(std::move(packets[packetsRead]));
+    packets[packetsRead] = std::move(_RxQueue.front());
+    _RxQueue.pop_front();
+    ++packetsRead;
+  }
   co_return ErrorCode{};
 }
 

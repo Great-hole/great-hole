@@ -4,6 +4,7 @@
 #include <chrono>
 #include <format>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -69,16 +70,36 @@ void EnsurePacketHeadroom(Packet& pkt, std::size_t required) {
 }
 
 auto ForwardEmittedPackets(const std::string& nodeName, const std::shared_ptr<PipelineSink<Packet>>& output,
+                           const std::shared_ptr<PipelineSink<std::span<Packet>>>& batchOutput,
                            std::size_t outHeadroom, std::vector<Packet>& emitted, Cancel& cancel)
     -> Omni::Fiber::Coroutine<ErrorCode> {
-  if (!output) {
+  if (emitted.empty() || (!output && !batchOutput)) {
+    co_return ErrorCode{};
+  }
+  if (cancel.IsTriggered()) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  for (auto& outPkt : emitted) {
+    EnsurePacketHeadroom(outPkt, outHeadroom);
+  }
+  if (batchOutput) {
+    std::span<Packet> span{emitted};
+    auto err = co_await batchOutput->Push(span, cancel);
+    if (err) {
+      if (err == Error(AppErrorCategory::kOperationAborted)) {
+        co_return err;
+      }
+      if (IsCriticalPipelineError(err)) {
+        BOOST_LOG_TRIVIAL(error) << std::format("{} downstream error: {}", nodeName, err.message());
+        co_return err;
+      }
+    }
     co_return ErrorCode{};
   }
   for (auto& outPkt : emitted) {
     if (cancel.IsTriggered()) {
       co_return Error(AppErrorCategory::kOperationAborted);
     }
-    EnsurePacketHeadroom(outPkt, outHeadroom);
     auto err = co_await output->Push(outPkt, cancel);
     if (err) {
       if (err == Error(AppErrorCategory::kOperationAborted)) {
@@ -105,6 +126,9 @@ FecEncodeNode::FecEncodeNode(std::string name, std::shared_ptr<FecSession> sessi
 }
 
 auto FecEncodeNode::GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> {
+  if (auto edge = MakePipelineEdge(_BatchOutput); edge.has_value()) {
+    return {std::move(*edge)};
+  }
   if (auto edge = MakePipelineEdge(_Output); edge.has_value()) {
     return {std::move(*edge)};
   }
@@ -123,6 +147,8 @@ auto FecEncodeNode::OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge
     -> ErrorCode {
   if (const auto* pkt = constraint.TryGet<Packet>(); pkt != nullptr) {
     BumpAtomicMax(_OutHeadroom, pkt->RequiredHeadroom);
+  } else if (const auto* batch = constraint.TryGet<std::span<Packet>>(); batch != nullptr) {
+    BumpAtomicMax(_OutHeadroom, batch->PerPacket.RequiredHeadroom);
   }
   return ErrorCode{};
 }
@@ -141,8 +167,37 @@ auto FecEncodeNode::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Corouti
   std::vector<Packet> emitted;
   emitted.swap(_BatchEmitted);
   auto output = _Output;
+  auto batchOutput = _BatchOutput;
   const auto outHeadroom = _OutHeadroom.load(std::memory_order_relaxed);
-  auto err = co_await ForwardEmittedPackets(_Name, output, outHeadroom, emitted, cancel);
+  auto err = co_await ForwardEmittedPackets(_Name, output, batchOutput, outHeadroom, emitted, cancel);
+  emitted.clear();
+  _BatchEmitted.swap(emitted);
+  co_return err;
+}
+
+auto FecEncodeNode::Push(std::span<Packet>& batch, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (batch.empty()) {
+    co_return ErrorCode{};
+  }
+  auto guard = co_await AcquireCancellableLock(_Mutex, cancel);
+  if (!guard) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+
+  _BatchEmitted.clear();
+  const auto now = std::chrono::steady_clock::now();
+  for (auto& pkt : batch) {
+    _Codec->OnPacket(std::move(pkt), _BatchEmitted, now);
+  }
+  if (_BatchEmitted.empty()) {
+    co_return ErrorCode{};
+  }
+  std::vector<Packet> emitted;
+  emitted.swap(_BatchEmitted);
+  auto output = _Output;
+  auto batchOutput = _BatchOutput;
+  const auto outHeadroom = _OutHeadroom.load(std::memory_order_relaxed);
+  auto err = co_await ForwardEmittedPackets(_Name, output, batchOutput, outHeadroom, emitted, cancel);
   emitted.clear();
   _BatchEmitted.swap(emitted);
   co_return err;
@@ -168,8 +223,9 @@ auto FecEncodeNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
     _Codec->Tick(emitted);
     if (!emitted.empty()) {
       auto output = _Output;
+      auto batchOutput = _BatchOutput;
       const auto outHeadroom = _OutHeadroom.load(std::memory_order_relaxed);
-      auto pushErr = co_await ForwardEmittedPackets(_WorkerName, output, outHeadroom, emitted, stop);
+      auto pushErr = co_await ForwardEmittedPackets(_WorkerName, output, batchOutput, outHeadroom, emitted, stop);
       if (pushErr && pushErr == Error(AppErrorCategory::kOperationAborted)) {
         break;
       }
@@ -188,6 +244,9 @@ FecDecodeNode::FecDecodeNode(std::string name, std::shared_ptr<FecSession> sessi
 }
 
 auto FecDecodeNode::GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> {
+  if (auto edge = MakePipelineEdge(_BatchOutput); edge.has_value()) {
+    return {std::move(*edge)};
+  }
   if (auto edge = MakePipelineEdge(_Output); edge.has_value()) {
     return {std::move(*edge)};
   }
@@ -205,6 +264,8 @@ auto FecDecodeNode::OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge
     -> ErrorCode {
   if (const auto* pkt = constraint.TryGet<Packet>(); pkt != nullptr) {
     BumpAtomicMax(_OutHeadroom, pkt->RequiredHeadroom);
+  } else if (const auto* batch = constraint.TryGet<std::span<Packet>>(); batch != nullptr) {
+    BumpAtomicMax(_OutHeadroom, batch->PerPacket.RequiredHeadroom);
   }
   return ErrorCode{};
 }
@@ -223,8 +284,37 @@ auto FecDecodeNode::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Corouti
   std::vector<Packet> emitted;
   emitted.swap(_BatchEmitted);
   auto output = _Output;
+  auto batchOutput = _BatchOutput;
   const auto outHeadroom = _OutHeadroom.load(std::memory_order_relaxed);
-  auto err = co_await ForwardEmittedPackets(_Name, output, outHeadroom, emitted, cancel);
+  auto err = co_await ForwardEmittedPackets(_Name, output, batchOutput, outHeadroom, emitted, cancel);
+  emitted.clear();
+  _BatchEmitted.swap(emitted);
+  co_return err;
+}
+
+auto FecDecodeNode::Push(std::span<Packet>& batch, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (batch.empty()) {
+    co_return ErrorCode{};
+  }
+  auto guard = co_await AcquireCancellableLock(_Mutex, cancel);
+  if (!guard) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+
+  _BatchEmitted.clear();
+  const auto now = std::chrono::steady_clock::now();
+  for (auto& pkt : batch) {
+    _Codec->OnPacket(std::move(pkt), _BatchEmitted, now);
+  }
+  if (_BatchEmitted.empty()) {
+    co_return ErrorCode{};
+  }
+  std::vector<Packet> emitted;
+  emitted.swap(_BatchEmitted);
+  auto output = _Output;
+  auto batchOutput = _BatchOutput;
+  const auto outHeadroom = _OutHeadroom.load(std::memory_order_relaxed);
+  auto err = co_await ForwardEmittedPackets(_Name, output, batchOutput, outHeadroom, emitted, cancel);
   emitted.clear();
   _BatchEmitted.swap(emitted);
   co_return err;
@@ -250,8 +340,9 @@ auto FecDecodeNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
     _Codec->Tick(emitted);
     if (!emitted.empty()) {
       auto output = _Output;
+      auto batchOutput = _BatchOutput;
       const auto outHeadroom = _OutHeadroom.load(std::memory_order_relaxed);
-      auto pushErr = co_await ForwardEmittedPackets(_WorkerName, output, outHeadroom, emitted, stop);
+      auto pushErr = co_await ForwardEmittedPackets(_WorkerName, output, batchOutput, outHeadroom, emitted, stop);
       if (pushErr && pushErr == Error(AppErrorCategory::kOperationAborted)) {
         break;
       }

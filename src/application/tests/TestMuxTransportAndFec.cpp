@@ -259,7 +259,7 @@ TEST(VpnMuxTransportTest, TcpPoolMuxTransportWithAeadFecAndSelfLoopBypass) {
 
     EXPECT_FALSE(co_await serverGraph->AttachWorker(serverFecEnc));
     EXPECT_FALSE(co_await serverGraph->AttachWorker(serverFecDec));
-    EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverInnerNode, serverFecEnc));
+    EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverInnerNode, std::static_pointer_cast<PipelineSink<Packet>>(serverFecEnc)));
     EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverOuterNode, serverWireIn));
 
     auto mockTun = std::make_shared<MockEndpoint>();
@@ -435,8 +435,8 @@ TEST(VpnMuxTransportTest, FakeTcpMuxTransportWithFecRecoversUnderPacketLoss) {
                                                         serverInnerNode->GetOutputSink());
     EXPECT_FALSE(co_await serverGraph->AttachWorker(serverFecEnc));
     EXPECT_FALSE(co_await serverGraph->AttachWorker(serverFecDec));
-    EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverInnerNode, serverFecEnc));
-    EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverOuterNode, serverFecDec));
+    EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverInnerNode, std::static_pointer_cast<PipelineSink<Packet>>(serverFecEnc)));
+    EXPECT_FALSE(co_await serverGraph->AttachEndpoint(serverOuterNode, std::static_pointer_cast<PipelineSink<Packet>>(serverFecDec)));
 
     // Deterministic 1-in-5 outer FEC frame drop (20% loss, <= 1 drop per 4-packet RS batch)
     class EveryFifthDropPattern final : public LossPattern {

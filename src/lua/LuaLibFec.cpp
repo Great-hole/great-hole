@@ -260,6 +260,16 @@ auto FecEncodeNodeSetOutput(lua_State* lua) -> int {
   return 0;
 }
 
+auto FecEncodeNodeSetBatchOutput(lua_State* lua) -> int {
+  auto& node = *LuaFecEncodeNode::Get(lua, 1);
+  std::shared_ptr<PipelineSink<std::span<Packet>>> output;
+  if (lua_gettop(lua) >= 2 && !lua_isnil(lua, 2)) {
+    output = CheckLuaPipelineBatchNode(lua, 2);
+  }
+  node->SetBatchOutput(std::move(output));
+  return 0;
+}
+
 auto FecEncodeNodeStats(lua_State* lua) -> int {
   auto& node = *LuaFecEncodeNode::Get(lua, 1);
   PushFecMetricsTable(lua, node->GetMetricsSnapshot());
@@ -276,6 +286,7 @@ auto FecEncodeNodeName(lua_State* lua) -> int {
 const auto kFecEncodeNodeMetatable = std::to_array<const struct luaL_Reg>({
     {.name = "__gc", .func = SafeCall<LuaFecEncodeNode::Gc>},
     {.name = "set_output", .func = SafeCall<FecEncodeNodeSetOutput>},
+    {.name = "set_batch_output", .func = SafeCall<FecEncodeNodeSetBatchOutput>},
     {.name = "stats", .func = SafeCall<FecEncodeNodeStats>},
     {.name = "name", .func = SafeCall<FecEncodeNodeName>},
     {.name = nullptr, .func = nullptr},
@@ -307,6 +318,16 @@ auto FecDecodeNodeSetOutput(lua_State* lua) -> int {
   return 0;
 }
 
+auto FecDecodeNodeSetBatchOutput(lua_State* lua) -> int {
+  auto& node = *LuaFecDecodeNode::Get(lua, 1);
+  std::shared_ptr<PipelineSink<std::span<Packet>>> output;
+  if (lua_gettop(lua) >= 2 && !lua_isnil(lua, 2)) {
+    output = CheckLuaPipelineBatchNode(lua, 2);
+  }
+  node->SetBatchOutput(std::move(output));
+  return 0;
+}
+
 auto FecDecodeNodeStats(lua_State* lua) -> int {
   auto& node = *LuaFecDecodeNode::Get(lua, 1);
   PushFecMetricsTable(lua, node->GetMetricsSnapshot());
@@ -323,6 +344,7 @@ auto FecDecodeNodeName(lua_State* lua) -> int {
 const auto kFecDecodeNodeMetatable = std::to_array<const struct luaL_Reg>({
     {.name = "__gc", .func = SafeCall<LuaFecDecodeNode::Gc>},
     {.name = "set_output", .func = SafeCall<FecDecodeNodeSetOutput>},
+    {.name = "set_batch_output", .func = SafeCall<FecDecodeNodeSetBatchOutput>},
     {.name = "stats", .func = SafeCall<FecDecodeNodeStats>},
     {.name = "name", .func = SafeCall<FecDecodeNodeName>},
     {.name = nullptr, .func = nullptr},
