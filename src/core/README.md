@@ -37,6 +37,7 @@ Cross-platform C++23 systematic Reed-Solomon packet erasure recovery and adaptiv
 - **`RS256`**: GF(256) (`0x11D`) Cauchy systematic Reed-Solomon encoder/decoder (strictly MDS for all `srcCount + repairCount <= 256`).
 - **`FecProtocol`**: Versioned (`kFecProtocolVersion = 1`) big-endian wire framing built on `PacketBuilder.hpp` (`kSource`, `kRepair`, `kSmall`, `kPing`, `kFeedback`).
 - **`AdaptiveOverhead`**: 8 pluggable redundancy controllers (`Static`, `EwmaStatic`, `EwmaDynamic`, `Pi`, `Mimd`, `Quantile`, `BurstAware`, `Gradient`) plus `ComputeFiniteBlockRepairs` exact Binomial-tail and Markov burst-variance (`B <= 2.5`) repair sizing.
+- **`FecEncodeNode` & `FecDecodeNode`** (`FecNodes.hpp`): First-class `PipelineNode` + `GraphWorkerNode` nodes integrating stateful FEC encoding, timer-driven batch flushes, paced repairs, `PING`/`FEEDBACK` probes, and reorder holdback directly into `PipelineGraph`.
 - **`FecSession` & `RsCodec`**: Lock-free shared session telemetry (`FecMetricsSnapshot`, RTT EWMA, raw wire loss/burst feedback) and stateful Cauchy RS encoder/decoder supporting 1..8 lane block interleaving, bounded `ReorderHoldMs`, 512-packet small-frame dedup, `LossDeadband`, and unilateral peer-restart sequence resync.
 
 ---
