@@ -4,3 +4,6 @@
 [submodule "libs/omni-timetravel"]
 	path = libs/omni-timetravel
 	url = https://github.com/kghost/omni-timetravel
+[submodule "libs/GSL"]
+	path = libs/GSL
+	url = https://github.com/microsoft/GSL.git

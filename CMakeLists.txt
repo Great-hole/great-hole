@@ -139,6 +139,7 @@ endif()
 
 set(OMNIFIBER_INTERNAL ON CACHE BOOL "" FORCE)
 
+add_subdirectory(libs/GSL)
 add_subdirectory(libs/omni-fiber)
 
 if(BUILD_TESTING)
