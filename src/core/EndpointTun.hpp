@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 
 #include <boost/asio.hpp>
@@ -26,6 +28,8 @@ public:
   [[nodiscard]] auto GetSendBufferBytes() const noexcept -> std::optional<int> { return _SendBufferBytes; }
 
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
 protected:

@@ -6,6 +6,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -66,6 +67,51 @@ template <> struct MessageTraits<Packet> {
       copy.SetMark(src._Mark);
     }
     return copy;
+  }
+};
+
+
+struct PacketBatchConstraint {
+  PacketConstraint PerPacket;
+  std::size_t MaxBatchSize = 0;
+};
+
+template <> struct MessageTraits<std::span<Packet>> {
+  using Constraint = PacketBatchConstraint;
+  static constexpr const char* kTypeName = "Span<Packet>";
+
+  static auto MergeForward(const Constraint& lhs, const Constraint& rhs) -> Constraint {
+    return {
+        .PerPacket = MessageTraits<Packet>::MergeForward(lhs.PerPacket, rhs.PerPacket),
+        .MaxBatchSize = (lhs.MaxBatchSize == 0) ? rhs.MaxBatchSize
+                        : (rhs.MaxBatchSize == 0) ? lhs.MaxBatchSize
+                                                  : std::min(lhs.MaxBatchSize, rhs.MaxBatchSize),
+    };
+  }
+
+  static auto MergeBackward(const Constraint& lhs, const Constraint& rhs) -> Constraint {
+    return {
+        .PerPacket = MessageTraits<Packet>::MergeBackward(lhs.PerPacket, rhs.PerPacket),
+        .MaxBatchSize = (lhs.MaxBatchSize == 0) ? rhs.MaxBatchSize
+                        : (rhs.MaxBatchSize == 0) ? lhs.MaxBatchSize
+                                                  : std::min(lhs.MaxBatchSize, rhs.MaxBatchSize),
+    };
+  }
+
+  static auto IsSatisfiable(const Constraint& constraint) -> ErrorCode {
+    return MessageTraits<Packet>::IsSatisfiable(constraint.PerPacket);
+  }
+
+  static auto CheckMessage(const Constraint& constraint, const std::span<Packet>& batch) -> ErrorCode {
+    if (constraint.MaxBatchSize != 0 && batch.size() > constraint.MaxBatchSize) {
+      return std::make_error_code(std::errc::invalid_argument);
+    }
+    for (const auto& pkt : batch) {
+      if (auto err = MessageTraits<Packet>::CheckMessage(constraint.PerPacket, pkt); err) {
+        return err;
+      }
+    }
+    return ErrorCode{};
   }
 };
 
