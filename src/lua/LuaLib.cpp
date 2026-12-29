@@ -32,6 +32,7 @@ static auto HoleOpen(lua_State* L) -> int {
   lua_setfield(L, -2, "wait_for_exit");
 
   // Register all other sub-units
+  RegisterFec(L, interface);
   RegisterFilter(L, interface);
   RegisterPipelineGraph(L, interface);
   RegisterEndpoint(L, interface);

@@ -27,6 +27,7 @@ foreach(suffix "" "-asan")
     LuaInterface.cpp
     LuaLib.cpp
     LuaLibEndpoint.cpp
+    LuaLibFec.cpp
     LuaLibFilter.cpp
     LuaLibPipelineGraph.cpp
     LuaLibUdp.cpp
@@ -46,6 +47,7 @@ foreach(suffix "" "-asan")
     omni-resolver${suffix}
     great-hole-core-endpoints${suffix}
     great-hole-core-nodes${suffix}
+    great-hole-core-nodes-fec${suffix}
     great-hole-application${suffix}
   )
 

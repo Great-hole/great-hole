@@ -18,6 +18,9 @@ The `core/nodes` module provides the `Packet`-specialized pipeline nodes, filter
 ### 4. Packet Operators (`PacketOperator.hpp`, `PacketOperatorNode.hpp`)
 - **`PacketOperator` / `PacketOperatorNode`**: Reusable boundary isolating pure synchronous stateful/timed `1 → 0..N` packet algorithms (`OnPacket`, `OnTimer` returning `Output { Packets, NextDeadline }`, optional `SetOutputHeadroom`) from `PipelineGraph` execution, deadline-driven `steady_timer` management, `Wake()` cross-direction signaling, and headroom constraint negotiation.
 
+### 5. Submodules
+- **`fec/` (`great-hole-core-nodes-fec`)**: Cauchy GF(256) Reed-Solomon FEC (`RsEncoder` / `RsDecoder` implementing `PacketOperator`), adaptive overhead controllers, `FilterLossSimulator`, and `MakeFecEncodeNode`/`MakeFecDecodeNode` factories. See [fec/README.md](fec/README.md).
+
 ## Usage Example
 
 ```cpp

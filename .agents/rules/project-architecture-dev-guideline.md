@@ -67,6 +67,9 @@ Documentation in this project is split into two categories based on target audie
 - **src/core/nodes**:
   - [src/core/nodes/README.md](../../src/core/nodes/README.md) - Public APIs for `PacketConstraint`, `EndpointNode`, `Filter`/`FilterXor`/`FilterNode`, and `PacketOperator`/`PacketOperatorNode`.
   - [src/core/nodes/DESIGN.md](../../src/core/nodes/DESIGN.md) - Internal design specs for `Packet` and `Endpoint` pipeline adapters, headroom negotiation, and timed packet operators.
+- **src/core/nodes/fec**:
+  - [src/core/nodes/fec/README.md](../../src/core/nodes/fec/README.md) - Public APIs for Cauchy GF(256) RS FEC (`RsEncoder` / `RsDecoder : PacketOperator`), adaptive overhead controllers, loss simulator, and `MakeFecEncodeNode`/`MakeFecDecodeNode` factories.
+  - [src/core/nodes/fec/DESIGN.md](../../src/core/nodes/fec/DESIGN.md) - Internal design of `RsEncoder`, `RsDecoder`, `FecSession`, deadline-driven `PacketOperator` scheduling, and cross-direction `Wake()` signaling.
 - **src/application**:
   - [src/application/README.md](../../src/application/README.md) - Public APIs and integration guidelines for connection tracking, VPN server, and multi-channel VPN client.
   - [src/application/DESIGN.md](../../src/application/DESIGN.md) - Internal architecture of the application module, detailing ConnectionTracker tables, timeouts, and ICMP matching.

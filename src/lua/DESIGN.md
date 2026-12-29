@@ -34,9 +34,11 @@ Defined in `LuaLibCommon.hpp`:
   - `Gc(L)` guards destruction with `if (auto* ptr = TryGet(L, 1)) { ptr->~Type(); }` so invalid userdata cannot trigger a `longjmp` or null dereference.
 - Polymorphic node acceptance is handled by `CheckLuaPipelineNode(lua_State* L, int index)`, which accepts:
   - `LuaPipelineNode` (`std::shared_ptr<PipelineSink<Packet>>`)
+  - `LuaPacketOperatorNode` (`std::shared_ptr<PacketOperatorNode>`, also accepted by `CheckLuaGraphWorkerNode` for `graph:attach_worker` / `graph:detach_worker`)
   - `LuaFanInNode` (`std::shared_ptr<FanInNode<Packet>>`)
   - `LuaFanOutNode` (`std::shared_ptr<FanOutNode<Packet>>`)
   - `LuaEndpointNode` (`std::shared_ptr<EndpointNode>`, automatically resolving to `GetOutputSink()`)
+- `LuaFecSession` (`std::shared_ptr<FecSession>`) exposes shared FEC session telemetry (`:stats()`) and feeds `hole.fec_encode_node` / `hole.fec_decode_node`, both of which return a generic `LuaPacketOperatorNode`.
 
 ---
 
@@ -50,5 +52,5 @@ Defined in `LuaLibCommon.hpp`:
 ### `init.lua` Extension Mechanism
 - `Hole.graph`'s metatable separates `__gc` from its `__index` methods table.
 - During `RegisterPipelineGraph`, the `__index` methods table is temporarily exposed on `hole._graph_methods`.
-- When embedded `init.lua` runs (immediately after `LuaOpenHole` and before any user script), it grabs `hole._graph_methods`, clears `hole._graph_methods = nil`, and attaches high-level helpers (`connect`, `connect_one_way`) directly onto the `Graph` method table without requiring Lua's `debug` library.
+- When embedded `init.lua` runs (immediately after `LuaOpenHole` and before any user script), it grabs `hole._graph_methods`, clears `hole._graph_methods = nil`, and attaches high-level helpers (`connect`, `connect_fec`, `connect_one_way`) directly onto the `Graph` method table without requiring Lua's `debug` library.
 - `graph:connect(a, b, opts)` rolls back the first `attach` via `pcall` if the second `attach` fails, relying on Lua 5.2+ yieldable `pcall`.

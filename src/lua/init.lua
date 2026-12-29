@@ -66,4 +66,87 @@ if graph_methods then
       end,
     }
   end
+
+  function graph_methods:connect_fec(inner, outer, session_or_cfg, opts)
+    opts = opts or {}
+    local session = session_or_cfg
+    if not hole.is_fec_session(session) then
+      session = hole.fec_session(session_or_cfg)
+    end
+
+    local inner_node = ensure_endpoint_node(inner, opts.name_inner)
+    local outer_node = ensure_endpoint_node(outer, opts.name_outer)
+
+    local enc_target = hole.chain(opts.filter_out or opts.filter, outer_node, {
+      name = opts.filter_name_out or (inner_node:name() .. "->fec-out-filter"),
+    })
+    local fec_enc = hole.fec_encode_node(
+      opts.encode_name or (inner_node:name() .. "->fec-enc"),
+      session,
+      enc_target
+    )
+
+    local fec_dec = hole.fec_decode_node(
+      opts.decode_name or (outer_node:name() .. "->fec-dec"),
+      session,
+      inner_node
+    )
+    local dec_entry = hole.chain(opts.filter_in or opts.filter, fec_dec, {
+      name = opts.filter_name_in or (outer_node:name() .. "->fec-in-filter"),
+    })
+
+    local attached_workers = {}
+    local attached_eps = {}
+    local function rollback()
+      for i = #attached_eps, 1, -1 do
+        pcall(self.detach, self, attached_eps[i])
+      end
+      for i = #attached_workers, 1, -1 do
+        pcall(self.detach_worker, self, attached_workers[i])
+      end
+    end
+
+    local ok, err = pcall(function()
+      self:attach_worker(fec_enc)
+      attached_workers[#attached_workers + 1] = fec_enc
+      self:attach_worker(fec_dec)
+      attached_workers[#attached_workers + 1] = fec_dec
+      self:attach(inner_node, fec_enc)
+      attached_eps[#attached_eps + 1] = inner_node
+      self:attach(outer_node, dec_entry)
+      attached_eps[#attached_eps + 1] = outer_node
+    end)
+    if not ok then
+      rollback()
+      error(err, 0)
+    end
+
+    local graph = self
+    return {
+      inner = inner_node,
+      outer = outer_node,
+      encode = fec_enc,
+      decode = fec_dec,
+      session = session,
+      stats = function()
+        return session:stats()
+      end,
+      detach = function()
+        local first_err = nil
+        local function try_step(fn, ...)
+          local step_ok, step_err = pcall(fn, ...)
+          if not step_ok and first_err == nil then
+            first_err = step_err
+          end
+        end
+        try_step(graph.detach, graph, inner_node)
+        try_step(graph.detach, graph, outer_node)
+        try_step(graph.detach_worker, graph, fec_enc)
+        try_step(graph.detach_worker, graph, fec_dec)
+        if first_err ~= nil then
+          error(first_err, 0)
+        end
+      end,
+    }
+  end
 end

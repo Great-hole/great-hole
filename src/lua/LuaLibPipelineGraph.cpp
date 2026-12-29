@@ -13,6 +13,7 @@
 #include "ErrorCode.hpp"
 #include "Filter.hpp"
 #include "FilterNode.hpp"
+#include "PacketOperatorNode.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "PipelineRoutingNodes.hpp"
@@ -45,6 +46,9 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSi
   if (auto* node = LuaPipelineNode::TryGet(L, index)) {
     return *node;
   }
+  if (auto* opNode = LuaPacketOperatorNode::TryGet(L, index)) {
+    return *opNode;
+  }
   if (auto* fanIn = LuaFanInNode::TryGet(L, index)) {
     return *fanIn;
   }
@@ -55,6 +59,16 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSi
     return (*epNode)->GetOutputSink();
   }
   throw std::runtime_error("expected Packet pipeline node or endpoint node");
+}
+
+auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode> {
+  if (auto* opNode = LuaPacketOperatorNode::TryGet(L, index)) {
+    return *opNode;
+  }
+  if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
+    return *epNode;
+  }
+  throw std::runtime_error("expected graph worker node");
 }
 
 namespace {
@@ -132,6 +146,36 @@ void GraphDetach(lua_State* L) {
   });
 }
 
+void GraphAttachWorker(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto worker = CheckLuaGraphWorkerNode(L, 2);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, worker = std::move(worker)](this auto self, lua_State* /*L*/,
+                                                         int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->AttachWorker(worker);
+    if (err) {
+      throw std::system_error(err, "graph attach_worker error");
+    }
+    co_return 0;
+  });
+}
+
+void GraphDetachWorker(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto worker = CheckLuaGraphWorkerNode(L, 2);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, worker = std::move(worker)](this auto self, lua_State* /*L*/,
+                                                         int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->DetachWorker(worker);
+    if (err) {
+      throw std::system_error(err, "graph detach_worker error");
+    }
+    co_return 0;
+  });
+}
+
 void GraphReplaceEndpoint(lua_State* L) {
   auto& graph = *LuaPipelineGraph::Get(L, 1);
   auto& epNode = *LuaEndpointNode::Get(L, 2);
@@ -166,6 +210,8 @@ const auto kGraphMethods = std::to_array<const struct luaL_Reg>({
     {.name = "stop", .func = SafeYield<GraphStop>},
     {.name = "attach", .func = SafeYield<GraphAttach>},
     {.name = "detach", .func = SafeYield<GraphDetach>},
+    {.name = "attach_worker", .func = SafeYield<GraphAttachWorker>},
+    {.name = "detach_worker", .func = SafeYield<GraphDetachWorker>},
     {.name = "replace_endpoint", .func = SafeYield<GraphReplaceEndpoint>},
     {.name = "snapshot", .func = SafeCall<GraphSnapshot>},
     {.name = "name", .func = SafeCall<GraphName>},
@@ -243,6 +289,39 @@ auto PipelineNodeName(lua_State* L) -> int {
 const auto kPipelineNodeMetatable = std::to_array<const struct luaL_Reg>({
     {.name = "__gc", .func = SafeCall<LuaPipelineNode::Gc>},
     {.name = "name", .func = SafeCall<PipelineNodeName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+// --- PacketOperatorNode ---
+
+auto PacketOperatorNodeSetOutput(lua_State* L) -> int {
+  auto& node = *LuaPacketOperatorNode::Get(L, 1);
+  std::shared_ptr<PipelineSink<Packet>> output;
+  if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+    output = CheckLuaPipelineNode(L, 2);
+  }
+  node->SetOutput(std::move(output));
+  return 0;
+}
+
+auto PacketOperatorNodeName(lua_State* L) -> int {
+  auto& node = *LuaPacketOperatorNode::Get(L, 1);
+  auto name = node->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+auto PacketOperatorNodeWake(lua_State* L) -> int {
+  auto& node = *LuaPacketOperatorNode::Get(L, 1);
+  node->Wake();
+  return 0;
+}
+
+const auto kPacketOperatorNodeMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaPacketOperatorNode::Gc>},
+    {.name = "set_output", .func = SafeCall<PacketOperatorNodeSetOutput>},
+    {.name = "name", .func = SafeCall<PacketOperatorNodeName>},
+    {.name = "wake", .func = SafeCall<PacketOperatorNodeWake>},
     {.name = nullptr, .func = nullptr},
 });
 
@@ -405,6 +484,13 @@ void RegisterPipelineGraph(lua_State* L, LuaInterface& interface) {
   lua_pushvalue(L, -1);
   lua_setfield(L, -2, "__index");
   luaL_setfuncs(L, kPipelineNodeMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  // PacketOperatorNode metatable
+  luaL_newmetatable(L, LuaPacketOperatorNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kPacketOperatorNodeMetatable.data(), 0);
   lua_pop(L, 1);
 
   // FanInNode metatable
