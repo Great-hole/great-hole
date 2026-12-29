@@ -14,6 +14,7 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.tun_split_ip(name)` -> `TunSplitIp` (`:start()`, `:stop()`, `:create_channel(ips)`, `:remove_channel(ch)`)
 - `hole.udp([port])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
 - `hole.udp_mux_server([port])` -> `UdpMux` (`:start()`, `:stop()`, `:create_channel(id [, endpoint | host, port])`)
+- `hole.tcp_pool([port [, opts]] | [opts])` -> `TcpPool` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
 - `hole.udp_dyn_mux([port])` -> `UdpDynMux` (`:start()`, `:stop()`, `:create_channel(psk16 [, endpoint | host, port])`, `:remove_channel(ch)`, `:set_channel_notification(notif)`)
 
 ### Filters

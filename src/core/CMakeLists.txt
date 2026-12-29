@@ -19,7 +19,10 @@ foreach(suffix "" "-asan")
     EndpointNode.cpp
     FecNodes.cpp
     Filter.cpp
+    EndpointTcpPool.cpp
     EndpointUdp.cpp
+    MultiConnScheduler.cpp
+    TransportAuth.cpp
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
     PipelineGraph.cpp
