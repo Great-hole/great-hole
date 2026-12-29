@@ -193,3 +193,48 @@ TEST(LuaPipelineGraphTest, BadArgumentsRaiseLuaErrorsCleanly) {
     u:stop()
   )lua");
 }
+
+TEST(LuaPipelineGraphTest, TransportCipherValidationNilOptionalsAndConnectOneWayReverse) {
+  RunLuaTestScript(R"lua(
+    -- R1-9: non-string cipher must raise clean Lua error (no longjmp across C++ objects).
+    local ok1, err1 = pcall(hole.fake_tcp, { local_ip = "2001:db8::1234:5678:9abc:def0", cipher = true })
+    assert(not ok1 and type(err1) == "string", "expected fake_tcp cipher error")
+    local ok2, err2 = pcall(hole.tcp_pool, { cipher = {} })
+    assert(not ok2 and type(err2) == "string", "expected tcp_pool cipher error")
+
+    -- H-10 & H-11: nil port and nil endpoint with ch_opts table.
+    local pool = hole.tcp_pool(nil, { cipher = "none" })
+    pool:start()
+    local ch_psk = string.rep("A", 32)
+    local pch = pool:create_channel(ch_psk, nil, { conns = 1 })
+    assert(pch ~= nil)
+    local ok3 = pcall(function() pool:create_channel(ch_psk, nil, "bad_opts") end)
+    assert(not ok3, "expected invalid ch_opts to fail")
+    pool:stop()
+
+    local ftcp = hole.fake_tcp(nil, { local_ip = "198.51.100.1", local_port = 8455, cipher = "none" })
+    ftcp:start()
+    local fch = ftcp:create_channel(ch_psk, nil, { conns = 1 })
+    assert(fch ~= nil)
+    local ok4 = pcall(function() ftcp:create_channel(ch_psk, nil, 123, { conns = 1 }) end)
+    assert(not ok4, "expected non-nil port with nil host to fail")
+    ftcp:stop()
+
+    -- H-9: connect_one_way forwards opts.reverse = true for asymmetric AEAD decrypt.
+    local u1 = hole.udp(0)
+    local u2 = hole.udp(0)
+    u1:start()
+    u2:start()
+    local c1 = u1:create_channel("127.0.0.1", 19010)
+    local c2 = u2:create_channel("127.0.0.1", 19011)
+    local aead = hole.filter_chacha20_poly1305(string.rep("K", 32))
+    local g = hole.graph("one-way-rev")
+    g:start()
+    g:connect_one_way(c1, c2, { filter = aead, reverse = true })
+    local snap = g:snapshot()
+    assert(#snap.edges >= 1)
+    g:stop()
+    u1:stop()
+    u2:stop()
+  )lua");
+}

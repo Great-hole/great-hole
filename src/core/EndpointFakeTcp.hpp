@@ -18,6 +18,7 @@
 #include <boost/asio.hpp>
 
 #include "Cancel.hpp"
+#include "ChaCha20Poly1305.hpp"
 #include "Coroutine.hpp"
 #include "Endpoint.hpp"
 #include "EndpointTcpPoolProtocol.hpp"
@@ -43,6 +44,8 @@ struct FakeTcpConfig {
   std::size_t MaxServerConns = 64;
   uint32_t HandshakeTimeoutMs = 6000;
   bool VerifyChecksum = true;
+  TransportCipher Cipher = TransportCipher::kNone;
+  bool ObfuscateLength = true;
 };
 
 struct FakeTcpChannelConfig {

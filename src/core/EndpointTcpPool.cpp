@@ -122,6 +122,11 @@ struct TcpPool::ConnSlot : public std::enable_shared_from_this<ConnSlot> {
   int LastMaintUnsent = 0;
   uint64_t UnsentStuckSinceMs = 0;
 
+  TransportAeadSession TxAead;
+  TransportAeadSession RxAead;
+  uint64_t TxRecSeq = 0;
+  uint64_t RxRecSeq = 0;
+
   uint64_t RttUs = 0;
   uint64_t CreatedMs = 0;
   uint64_t LastRxMs = 0;
@@ -502,9 +507,9 @@ auto TcpPool::HandleAcceptedSocket(boost::asio::ip::tcp::socket sock) -> Omni::F
     padLen = plen;
     return 0;
   });
-  (void)flags;
-
-  if (protoVer != kProtoVersion || padLen > kMaxHandshakePad || recLen != kClientHelloMinLen + padLen) {
+  const uint8_t expectedFlags = EncodeHandshakeFlags(_Cfg.Cipher, _Cfg.ObfuscateLength);
+  if (protoVer != kProtoVersion || flags != expectedFlags || padLen > kMaxHandshakePad ||
+      recLen != kClientHelloMinLen + padLen) {
     ++_AuthFailures;
     co_await RunTarpit(std::move(sock));
     co_return;
@@ -548,7 +553,7 @@ auto TcpPool::HandleAcceptedSocket(boost::asio::ip::tcp::socket sock) -> Omni::F
 
   auto respBody = std::span<uint8_t>(resp).subspan(kRecordHeaderSize, respBodyLen);
   PacketBuilder<ServerAcceptPrefixComponent, 0>{respBody}(
-      kProtoVersion, uint8_t{0}, std::span<const uint8_t, kTransportNonceSize>(serverNonce), srvPadLen);
+      kProtoVersion, expectedFlags, std::span<const uint8_t, kTransportNonceSize>(serverNonce), srvPadLen);
   if (srvPadLen > 0U) {
     FillRandomBytes(respBody.subspan(kServerAcceptPrefixLen, srvPadLen));
   }
@@ -573,6 +578,8 @@ auto TcpPool::HandleAcceptedSocket(boost::asio::ip::tcp::socket sock) -> Omni::F
 
   TuneTcpSocket(sock, _Cfg.Bbr, matchedCh->_Cfg.RecvBuf, matchedCh->_Cfg.SendBuf);
   auto slot = std::make_shared<ConnSlot>(_Executor, remoteSlotIdx);
+  DeriveTransportAeadPair(matchedCh->_Psk, clientNonce, serverNonce, kLabelKeys, true, _Cfg.Cipher,
+                          _Cfg.ObfuscateLength, slot->TxAead, slot->RxAead);
   slot->Socket = std::move(sock);
   const uint64_t nowMs = MonoMillis();
   slot->CreatedMs = nowMs;
@@ -793,8 +800,9 @@ auto TcpPool::Channel::ClientSlotLoop(std::size_t slotIdx) -> Omni::Fiber::Corou
     WriteRecordHeader(hello, static_cast<uint16_t>(helloBodyLen));
 
     auto helloBody = std::span<uint8_t>(hello).subspan(kRecordHeaderSize, helloBodyLen);
+    const uint8_t expectedFlags = EncodeHandshakeFlags(_Parent._Cfg.Cipher, _Parent._Cfg.ObfuscateLength);
     PacketBuilder<ClientHelloPrefixComponent, 0>{helloBody}(
-        kProtoVersion, uint8_t{0}, static_cast<uint16_t>(slotIdx), UnixSeconds(),
+        kProtoVersion, expectedFlags, static_cast<uint16_t>(slotIdx), UnixSeconds(),
         std::span<const uint8_t, kTransportNonceSize>(clientNonce), padLen);
     if (padLen > 0U) {
       FillRandomBytes(helloBody.subspan(kClientHelloPrefixLen, padLen));
@@ -864,21 +872,24 @@ auto TcpPool::Channel::ClientSlotLoop(std::size_t slotIdx) -> Omni::Fiber::Corou
         uint8_t srvVer = 0;
         uint8_t srvFlags = 0;
         uint8_t srvPad = 0;
+        std::array<uint8_t, kTransportNonceSize> serverNonce{};
         PacketParser<int, ServerAcceptPrefixComponent, 0>{srvBody}(
-            [&](uint8_t ver, uint8_t flg, std::span<const uint8_t, kTransportNonceSize> /*sNonce*/,
-                uint8_t plen) -> int {
+            [&](uint8_t ver, uint8_t flg, std::span<const uint8_t, kTransportNonceSize> sNonce, uint8_t plen) -> int {
               srvVer = ver;
               srvFlags = flg;
+              std::ranges::copy(sNonce, serverNonce.begin());
               srvPad = plen;
               return 0;
             });
-        (void)srvFlags;
 
-        if (srvVer == kProtoVersion && srvPad <= kMaxHandshakePad && respLen == kServerAcceptMinLen + srvPad) {
+        if (srvVer == kProtoVersion && srvFlags == expectedFlags && srvPad <= kMaxHandshakePad &&
+            respLen == kServerAcceptMinLen + srvPad) {
           const std::size_t srvSigned = kServerAcceptPrefixLen + srvPad;
           const auto expected = HmacSha256(_Psk, {AsBytes(kLabelS2C), clientNonce, srvBody.first(srvSigned)});
           const auto gotMac = srvBody.subspan(srvSigned, kSha256DigestSize).first<kSha256DigestSize>();
           if (ConstantTimeEqual32(expected, gotMac)) {
+            DeriveTransportAeadPair(_Psk, clientNonce, serverNonce, kLabelKeys, false, _Parent._Cfg.Cipher,
+                                    _Parent._Cfg.ObfuscateLength, slot->TxAead, slot->RxAead);
             const std::size_t consumed = kRecordHeaderSize + respLen;
             if (got > consumed) {
               const std::size_t extra = got - consumed;
@@ -930,13 +941,16 @@ void TcpPool::Channel::SealStagedToPending(ConnSlot& slot) {
   if (slot.StagePkts == 0U || slot.StageLen <= 1U) {
     return;
   }
-  const std::size_t wireNeed = TcpPoolProto::kRecordHeaderSize + slot.StageLen;
+  const std::size_t wireBodyLen = slot.StageLen + slot.TxAead.TagOverhead();
+  const std::size_t wireNeed = TcpPoolProto::kRecordHeaderSize + wireBodyLen;
   const std::size_t oldSize = slot.TxPending.size();
   slot.TxPending.resize(oldSize + wireNeed);
   auto dst = std::span<uint8_t>(slot.TxPending).subspan(oldSize, wireNeed);
-  TcpPoolProto::WriteRecordHeader(dst, static_cast<uint16_t>(slot.StageLen));
-  std::ranges::copy(std::span<const uint8_t>(slot.StageBuf).first(slot.StageLen),
-                    dst.subspan(TcpPoolProto::kRecordHeaderSize).begin());
+  const uint64_t recSeq = slot.TxRecSeq++;
+  TcpPoolProto::WriteRecordHeader(dst, static_cast<uint16_t>(wireBodyLen));
+  slot.TxAead.MaskTcpPoolHeader(recSeq, dst.first<TcpPoolProto::kRecordHeaderSize>());
+  (void)slot.TxAead.SealTcpPoolBody(recSeq, std::span<const uint8_t>(slot.StageBuf).first(slot.StageLen),
+                                    dst.subspan(TcpPoolProto::kRecordHeaderSize));
   slot.StageLen = 1;
   slot.StagePkts = 0;
   ++_TxRecords;
@@ -1055,18 +1069,27 @@ void TcpPool::Channel::EnqueueControlFrame(const std::shared_ptr<ConnSlot>& slot
   SealStagedToPending(*slot);
 
   const std::size_t frameLen = 1U + body.size();
-  const std::size_t wireNeed = TcpPoolProto::kRecordHeaderSize + frameLen;
+  if (frameLen > 128U) {
+    return;
+  }
+  std::array<uint8_t, 128> plainCtrl{};
+  plainCtrl[0] = static_cast<uint8_t>(type);
+  if (!body.empty()) {
+    std::ranges::copy(body, std::span<uint8_t>(plainCtrl).subspan(1U).begin());
+  }
+  const std::size_t wireBodyLen = frameLen + slot->TxAead.TagOverhead();
+  const std::size_t wireNeed = TcpPoolProto::kRecordHeaderSize + wireBodyLen;
   if (slot->TxPending.size() + wireNeed > kWireOutBufCap) {
     return;
   }
   const std::size_t oldSize = slot->TxPending.size();
   slot->TxPending.resize(oldSize + wireNeed);
   auto dst = std::span<uint8_t>(slot->TxPending).subspan(oldSize, wireNeed);
-  TcpPoolProto::WriteRecordHeader(dst, static_cast<uint16_t>(frameLen));
-  dst[TcpPoolProto::kRecordHeaderSize] = static_cast<uint8_t>(type);
-  if (!body.empty()) {
-    std::ranges::copy(body, dst.subspan(TcpPoolProto::kRecordHeaderSize + 1U).begin());
-  }
+  const uint64_t recSeq = slot->TxRecSeq++;
+  TcpPoolProto::WriteRecordHeader(dst, static_cast<uint16_t>(wireBodyLen));
+  slot->TxAead.MaskTcpPoolHeader(recSeq, dst.first<TcpPoolProto::kRecordHeaderSize>());
+  (void)slot->TxAead.SealTcpPoolBody(recSeq, std::span<const uint8_t>(plainCtrl).first(frameLen),
+                                     dst.subspan(TcpPoolProto::kRecordHeaderSize));
   ++_TxRecords;
   FlushSlotNow(slot);
 }
@@ -1253,18 +1276,28 @@ auto TcpPool::Channel::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coro
 auto TcpPool::Channel::SlotReadLoop(std::shared_ptr<ConnSlot> slot) -> Omni::Fiber::Coroutine<void> {
   using namespace TcpPoolProto;
 
+  std::vector<uint8_t> plainRecordBuf(kMaxRecordPayload + kPoly1305TagSize);
   auto parseRecords = [&]() -> bool {
     while (slot->InAvail() >= kRecordHeaderSize) {
       const auto availSpan = std::span<const uint8_t>(slot->InBuf).subspan(slot->InOff, slot->InAvail());
+      std::array<uint8_t, kRecordHeaderSize> hdrCopy{};
+      std::ranges::copy(availSpan.first(kRecordHeaderSize), hdrCopy.begin());
+      slot->RxAead.MaskTcpPoolHeader(slot->RxRecSeq, hdrCopy);
       uint16_t recLen = 0;
-      if (!ParseRecordHeader(availSpan.first(kRecordHeaderSize), recLen) || recLen > kMaxRecordPayload) {
+      if (!ParseRecordHeader(hdrCopy, recLen) || recLen > kMaxRecordPayload + slot->RxAead.TagOverhead()) {
         return false;
       }
       if (availSpan.size() < kRecordHeaderSize + recLen) {
         break;
       }
+      const uint64_t curRecSeq = slot->RxRecSeq++;
       if (recLen > 0U) {
-        const auto recBody = availSpan.subspan(kRecordHeaderSize, recLen);
+        const auto wireBody = availSpan.subspan(kRecordHeaderSize, recLen);
+        std::size_t plainLen = 0;
+        if (!slot->RxAead.OpenTcpPoolBody(curRecSeq, wireBody, plainRecordBuf, plainLen) || plainLen == 0U) {
+          return false;
+        }
+        const auto recBody = std::span<const uint8_t>(plainRecordBuf).first(plainLen);
         ++_RxRecords;
         const auto ftype = static_cast<FrameType>(recBody[0]);
         if (ftype == FrameType::kDataBatch) {
