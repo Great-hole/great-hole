@@ -13,6 +13,7 @@ foreach(suffix "" "-asan")
   set(target_core "great-hole-core${suffix}")
 
   set(core_sources
+    AdaptiveOverhead.cpp
     BackoffTimer.cpp
     Endpoint.cpp
     EndpointNode.cpp
@@ -21,6 +22,9 @@ foreach(suffix "" "-asan")
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
     PipelineGraph.cpp
+    LossSimulator.cpp
+    RS256.cpp
+    RsCodec.cpp
     UtilConsole.cpp
   )
 
