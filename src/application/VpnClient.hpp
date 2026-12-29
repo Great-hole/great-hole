@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <variant>
@@ -21,8 +22,10 @@
 #include "EndpointNode.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
+#include "FecConfig.hpp"
 #include "Filter.hpp"
 #include "InterfaceCommonTypes.hpp"
+#include "MuxTransport.hpp"
 #include "Packet.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
@@ -39,6 +42,13 @@ class VpnClientSession;
 
 class VpnClient : public ServiceBase, public UdpDynMux::ChannelNotification, public SplitRule::Callback {
 public:
+  struct TunnelOptions {
+    std::vector<char> EncryptionKey;
+    std::shared_ptr<MuxTransport> Transport;
+    std::optional<std::shared_ptr<gh::Filter>> CustomFilter;
+    std::optional<FecConfig> Fec;
+  };
+
   class Mark : public ConnectionMark, public PacketMark {
   public:
     struct ToBeSelected {};
@@ -83,8 +93,8 @@ public:
 
   [[nodiscard]] auto GetName() const -> std::string override;
   [[nodiscard]] auto GetLocalPort() const -> std::optional<uint16_t> {
-    if (_RunningContext.has_value() && _RunningContext->UdpDynMux) {
-      return _RunningContext->UdpDynMux->LocalEndpoint().port();
+    if (_RunningContext.has_value() && _RunningContext->Transport) {
+      return _RunningContext->Transport->GetLocalPort();
     }
     return std::nullopt;
   }
@@ -99,6 +109,8 @@ public:
   auto Start() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Start(std::unique_ptr<RoutingMode> routingMode, std::vector<char> encryptionKey = {},
              std::weak_ptr<SplitRule> vpnSplitRule = {}) -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto StartWithOptions(std::unique_ptr<RoutingMode> routingMode, TunnelOptions options,
+                        std::weak_ptr<SplitRule> vpnSplitRule = {}) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto Stop() -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto MigrateTun() -> Omni::Fiber::Coroutine<ErrorCode>;
 
@@ -107,6 +119,7 @@ public:
   auto DetachLocalEndpoint(const std::shared_ptr<DnsPacketEndpoint>& endpoint) -> Omni::Fiber::Coroutine<void>;
 
   auto AddEndpoint(const UdpDynMux::PskType& psk, const std::string& address) -> std::weak_ptr<VpnClientSession>;
+  auto AddEndpoint(std::span<const uint8_t> psk, const std::string& address) -> std::weak_ptr<VpnClientSession>;
   void RemoveEndpoint(const std::weak_ptr<VpnClientSession>& weak);
 
   auto StartEndpoint(const std::weak_ptr<VpnClientSession>& weak) -> Omni::Fiber::Coroutine<void>;
@@ -141,13 +154,14 @@ private:
     };
 
     RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode, std::shared_ptr<Endpoint> tun,
-                   std::shared_ptr<gh::UdpDynMux> udpDynMux, std::shared_ptr<gh::Filter> filter,
-                   std::weak_ptr<gh::SplitRule> vpnSplitRule);
+                   std::shared_ptr<MuxTransport> transport, std::shared_ptr<gh::Filter> filter,
+                   std::optional<FecConfig> fec, std::weak_ptr<gh::SplitRule> vpnSplitRule);
 
     std::unique_ptr<RoutingMode> Mode;
     std::shared_ptr<Endpoint> Tun;
-    std::shared_ptr<gh::UdpDynMux> UdpDynMux;
+    std::shared_ptr<MuxTransport> Transport;
     std::shared_ptr<gh::Filter> Filter;
+    std::optional<FecConfig> Fec;
     std::weak_ptr<gh::SplitRule> VpnSplitRule;
 
     std::shared_ptr<PipelineGraph> Graph;
@@ -169,7 +183,10 @@ private:
 class VpnClientSession : public UdpDynMux::ChannelNotificationTarget,
                          public std::enable_shared_from_this<VpnClientSession> {
 public:
-  explicit VpnClientSession(UdpDynMux::PskType psk, std::string address) : psk(psk), address(std::move(address)) {}
+  explicit VpnClientSession(const UdpDynMux::PskType& pskArr, std::string addr)
+      : psk(pskArr.begin(), pskArr.end()), address(std::move(addr)) {}
+  explicit VpnClientSession(std::span<const uint8_t> pskSpan, std::string addr)
+      : psk(pskSpan.begin(), pskSpan.end()), address(std::move(addr)) {}
   ~VpnClientSession() override = default;
 
   VpnClientSession(const VpnClientSession&) = delete;
@@ -179,7 +196,7 @@ public:
 
   [[nodiscard]] auto GetDescription() const -> std::string { return address; }
 
-  const UdpDynMux::PskType psk;
+  const std::vector<uint8_t> psk;
   const std::string address;
   Interface::TrafficStats AccumulatedStats;
 
@@ -192,26 +209,30 @@ public:
   };
 
   struct ActionStart {
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
   };
   struct ActionStartInterrupted {
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
   };
   struct ActionClosed {};
   struct ActionStarted {
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
+    std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
   struct ActionStop {
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
+    std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
   struct ActionStopped {
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
   };
 
   struct StateNone {
@@ -223,30 +244,36 @@ public:
     explicit StateStarting(ActionStart action) : Channel(std::move(action.Channel)) {}
     explicit StateStarting(ActionStopped action) : Channel(std::move(action.Channel)) {}
 
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
   };
   struct StateStartInterrupted {
     explicit StateStartInterrupted(ActionStartInterrupted action) : Channel(std::move(action.Channel)) {}
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
   };
   struct StateRunningData {
     explicit StateRunningData(ActionStarted action)
         : Channel(std::move(action.Channel)), BranchNode(std::move(action.BranchNode)),
-          OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)) {}
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+          OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)),
+          FecEncodeWorker(std::move(action.FecEncodeWorker)), FecDecodeWorker(std::move(action.FecDecodeWorker)) {}
+    std::shared_ptr<Endpoint> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
+    std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
   struct StateStoppingData {
     explicit StateStoppingData(ActionStop action)
         : Channel(std::move(action.Channel)), BranchNode(std::move(action.BranchNode)),
-          OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)) {}
+          OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)),
+          FecEncodeWorker(std::move(action.FecEncodeWorker)), FecDecodeWorker(std::move(action.FecDecodeWorker)) {}
 
-    std::shared_ptr<UdpDynMux::Channel> Channel;
+    std::shared_ptr<Endpoint> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
+    std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
 
   StateMachine<State::kNone,

@@ -20,7 +20,10 @@
 #include "Endpoint.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
+#include "FecCodec.hpp"
+#include "FecNodes.hpp"
 #include "InterfaceCommonTypes.hpp"
+#include "MuxTransport.hpp"
 #include "ResolverHelper.hpp"
 #include "ServiceBase.hpp"
 #include "Utils/Overload.hpp"
@@ -115,17 +118,17 @@ auto VpnClient::Mark::Validate() const -> bool {
 }
 
 VpnClient::RunningContext::RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode,
-                                          std::shared_ptr<Endpoint> tun, std::shared_ptr<gh::UdpDynMux> udpDynMux,
-                                          std::shared_ptr<gh::Filter> filter,
+                                          std::shared_ptr<Endpoint> tun, std::shared_ptr<MuxTransport> transport,
+                                          std::shared_ptr<gh::Filter> filter, std::optional<FecConfig> fec,
                                           std::weak_ptr<gh::SplitRule> vpnSplitRule)
-    : Mode(std::move(mode)), Tun(std::move(tun)), UdpDynMux(std::move(udpDynMux)), Filter(std::move(filter)),
-      VpnSplitRule(std::move(vpnSplitRule)),
-      Graph(std::make_shared<PipelineGraph>(std::format("VpnClientGraph[{}]", UdpDynMux->GetName()))),
+    : Mode(std::move(mode)), Tun(std::move(tun)), Transport(std::move(transport)), Filter(std::move(filter)),
+      Fec(fec), VpnSplitRule(std::move(vpnSplitRule)),
+      Graph(std::make_shared<PipelineGraph>(std::format("VpnClientGraph[{}]", Transport->GetName()))),
       OsEndpoint(std::make_shared<EndpointNode>(Tun, std::format("OsEndpoint[{}]", Tun->GetName()))),
       OsFanIn(std::make_shared<FanInNode<Packet>>("OsFanIn", OsEndpoint->GetOutputSink())),
       OutboundRouter(
           std::make_shared<VpnOutboundNode>("VpnOutboundRouter", *parent._ConnectionTracker, *Mode, parent._Sessions)) {
-  UdpDynMux->SetChannelNotification(parent);
+  Transport->SetChannelNotification(parent);
 }
 
 VpnClient::VpnClient(boost::asio::any_io_executor executor, Interface::DataPlaneCallbacks& callbacks)
@@ -140,7 +143,9 @@ VpnClient::~VpnClient() {
 }
 
 auto VpnClient::GetName() const -> std::string {
-  return std::format("VpnClient:[{}]", _RunningContext ? _RunningContext->UdpDynMux->GetName() : "stopped");
+  return std::format("VpnClient:[{}]", (_RunningContext && _RunningContext->Transport)
+                                           ? _RunningContext->Transport->GetName()
+                                           : "stopped");
 }
 
 auto VpnClient::Start() -> Omni::Fiber::Coroutine<ErrorCode> {
@@ -149,6 +154,12 @@ auto VpnClient::Start() -> Omni::Fiber::Coroutine<ErrorCode> {
 
 auto VpnClient::Start(std::unique_ptr<RoutingMode> routingMode, std::vector<char> encryptionKey,
                       std::weak_ptr<SplitRule> vpnSplitRule) -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await StartWithOptions(std::move(routingMode), TunnelOptions{.EncryptionKey = std::move(encryptionKey)},
+                                      std::move(vpnSplitRule));
+}
+
+auto VpnClient::StartWithOptions(std::unique_ptr<RoutingMode> routingMode, TunnelOptions options,
+                                 std::weak_ptr<SplitRule> vpnSplitRule) -> Omni::Fiber::Coroutine<ErrorCode> {
   if (_State == State::kRunning) {
     co_return ErrorCode{};
   }
@@ -167,12 +178,21 @@ auto VpnClient::Start(std::unique_ptr<RoutingMode> routingMode, std::vector<char
     co_return err;
   }
 
-  auto udpDynMux = routingMode->CreateUdpDynMux(_Executor);
-  auto filter = routingMode->CreateFilter(std::move(encryptionKey));
+  auto transport = options.Transport ? std::move(options.Transport) : routingMode->CreateMuxTransport(_Executor);
+  if (!transport) {
+    auto err = Error(AppErrorCategory::kOperationAborted);
+    BOOST_LOG_TRIVIAL(error) << "Failed to create MuxTransport";
+    _Callbacks.OnVpnStateChanged(TunnelState::Failed, err.message());
+    co_return err;
+  }
+
+  auto filter = options.CustomFilter.has_value() ? std::move(*options.CustomFilter)
+                                                 : routingMode->CreateFilter(std::move(options.EncryptionKey));
+  auto fecCfg = options.Fec.has_value() ? options.Fec : routingMode->CreateFecConfig();
 
   assert(!_RunningContext.has_value());
-  _RunningContext.emplace(*this, std::move(routingMode), std::move(tun), std::move(udpDynMux), std::move(filter),
-                          std::move(vpnSplitRule));
+  _RunningContext.emplace(*this, std::move(routingMode), std::move(tun), std::move(transport), std::move(filter),
+                          fecCfg, std::move(vpnSplitRule));
 
   auto err = co_await ServiceBase::Start();
   if (err) {
@@ -206,6 +226,7 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   auto err = co_await _RunningContext->Mode->Start();
   if (err) {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to start RoutingMode: " << err.message();
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
   }
@@ -214,15 +235,17 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   if (err) {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to start ConnectionTracker: " << err.message();
     co_await _RunningContext->Mode->Stop();
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
   }
 
-  err = co_await _RunningContext->UdpDynMux->Start();
+  err = co_await _RunningContext->Transport->Start();
   if (err) {
-    BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to start UdpDynMux: " << err.message();
+    BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to start MuxTransport: " << err.message();
     co_await _ConnectionTracker->Stop();
     co_await _RunningContext->Mode->Stop();
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
   }
@@ -230,9 +253,10 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   err = co_await _RunningContext->Graph->Start();
   if (err) {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to start PipelineGraph: " << err.message();
-    co_await _RunningContext->UdpDynMux->Stop();
+    co_await _RunningContext->Transport->Stop();
     co_await _ConnectionTracker->Stop();
     co_await _RunningContext->Mode->Stop();
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
   }
@@ -244,9 +268,10 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   if (err) {
     BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to start Tun: " << err.message();
     co_await _RunningContext->Graph->Stop();
-    co_await _RunningContext->UdpDynMux->Stop();
+    co_await _RunningContext->Transport->Stop();
     co_await _ConnectionTracker->Stop();
     co_await _RunningContext->Mode->Stop();
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
   }
@@ -257,9 +282,10 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_await _RunningContext->Graph->RunOnControlFiber(
         [initialTun]() -> Omni::Fiber::Coroutine<ErrorCode> { co_return co_await initialTun->Stop(); });
     co_await _RunningContext->Graph->Stop();
-    co_await _RunningContext->UdpDynMux->Stop();
+    co_await _RunningContext->Transport->Stop();
     co_await _ConnectionTracker->Stop();
     co_await _RunningContext->Mode->Stop();
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
   }
@@ -317,7 +343,10 @@ auto VpnClient::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_await _RunningContext->Graph->Stop();
     _RunningContext->Graph.reset();
   }
-  co_await _RunningContext->UdpDynMux->Stop();
+  if (_RunningContext->Transport) {
+    _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
+    co_await _RunningContext->Transport->Stop();
+  }
   co_await _ConnectionTracker->Stop();
   co_await _RunningContext->Mode->Stop();
   _RunningContext.reset();
@@ -374,6 +403,11 @@ auto VpnClient::DetachLocalEndpoint(const std::shared_ptr<DnsPacketEndpoint>& en
 
 auto VpnClient::AddEndpoint(const UdpDynMux::PskType& psk, const std::string& address)
     -> std::weak_ptr<VpnClientSession> {
+  return AddEndpoint(std::span<const uint8_t>(psk), address);
+}
+
+auto VpnClient::AddEndpoint(std::span<const uint8_t> psk, const std::string& address)
+    -> std::weak_ptr<VpnClientSession> {
   auto session = std::make_shared<VpnClientSession>(psk, address);
   _Sessions.insert(session);
   return session;
@@ -397,8 +431,9 @@ auto VpnClient::StartEndpoint(const std::weak_ptr<VpnClientSession>& weak) -> Om
       [&](C<VpnClientSession::State::kNone>, auto& /*data*/) ->
       typename decltype(session->State)::CoroutineActionResult<VpnClientSession::State::kNone> {
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Starting, "");
-        auto channel = co_await _RunningContext->UdpDynMux->CreateChannel(
-            session->psk, *session, FindResolverEndpoint(session->address, *_RunningContext->UdpDynMux));
+        auto channel = co_await _RunningContext->Transport->CreateMuxChannel(
+            session->psk, *session,
+            FindResolverEndpoint(session->address, _RunningContext->Transport->GetResolveFor()));
         if (channel) {
           co_return VpnClientSession::ActionStart{.Channel = std::move(channel)};
         } else {
@@ -431,20 +466,22 @@ auto VpnClient::StopEndpoint(const std::weak_ptr<VpnClientSession>& weak) -> Omn
             .BranchNode = std::move(data.BranchNode),
             .OutboundSink = std::move(data.OutboundSink),
             .InboundTarget = std::move(data.InboundTarget),
+            .FecEncodeWorker = std::move(data.FecEncodeWorker),
+            .FecDecodeWorker = std::move(data.FecDecodeWorker),
         };
       },
   });
 
   if (needStop) {
     _Callbacks.OnEndpointStateChanged(session, TunnelState::Stopping, "");
-    // Because RemoveChannel calls OnChannelClosed callback, which modifies state, we can not call it inside state
+    // Because RemoveMuxChannel calls OnChannelClosed callback, which modifies state, we can not call it inside state
     // action, otherwise it will deadlock. Instead we do it here.
     if (session->State.IsState<VpnClientSession::State::kStopping>()) {
       auto& data = session->State.GetData<VpnClientSession::State::kStopping>();
-      co_await _RunningContext->UdpDynMux->RemoveChannel(data.Channel);
+      co_await _RunningContext->Transport->RemoveMuxChannel(data.Channel);
     } else if (session->State.IsState<VpnClientSession::State::kStartInterrupted>()) {
       auto& data = session->State.GetData<VpnClientSession::State::kStartInterrupted>();
-      co_await _RunningContext->UdpDynMux->RemoveChannel(data.Channel);
+      co_await _RunningContext->Transport->RemoveMuxChannel(data.Channel);
     } else {
       assert(false);
     }
@@ -470,24 +507,79 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
   co_await session->State.Action(Overload{
       [&](C<VpnClientSession::State::kStarting>, auto& data) ->
       typename decltype(session->State)::CoroutineActionResult<VpnClientSession::State::kStarting> {
+        const auto sessionTag =
+            std::format("{}@{:p}", session->address, static_cast<const void*>(session.get()));
         auto branchNode =
-            std::make_shared<EndpointNode>(data.Channel, std::format("SessionEndpoint[{}]", session->address));
+            std::make_shared<EndpointNode>(data.Channel, std::format("SessionEndpoint[{}]", sessionTag));
+
+        std::shared_ptr<Filter> sessionFilter;
+        if (_RunningContext->Filter) {
+          sessionFilter = _RunningContext->Filter->Clone();
+          if (!sessionFilter) {
+            sessionFilter = _RunningContext->Filter;
+          }
+        }
 
         auto branchOut = branchNode->GetOutputSink();
-        std::shared_ptr<PipelineSink<Packet>> outboundSink = branchOut;
-        std::shared_ptr<PipelineSink<Packet>> inboundTarget =
-            std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", session->address), *_ConnectionTracker,
+        std::shared_ptr<PipelineSink<Packet>> wireOut = branchOut;
+        if (sessionFilter) {
+          wireOut = std::make_shared<FilterNode>(std::format("FilterFwd[{}]", sessionTag),
+                                                 sessionFilter, branchOut, false);
+        }
+
+        std::shared_ptr<PipelineSink<Packet>> outboundSink = wireOut;
+        std::shared_ptr<PipelineSink<Packet>> innerInbound =
+            std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", sessionTag), *_ConnectionTracker,
                                              *_RunningContext->Mode, session, _RunningContext->OsFanIn);
 
-        if (_RunningContext->Filter) {
-          outboundSink = std::make_shared<FilterNode>(std::format("FilterFwd[{}]", session->address),
-                                                      _RunningContext->Filter, branchOut);
-          inboundTarget = std::make_shared<FilterNode>(std::format("FilterRev[{}]", session->address),
-                                                       _RunningContext->Filter, inboundTarget);
+        std::shared_ptr<FecEncodeNode> fecEncode;
+        std::shared_ptr<FecDecodeNode> fecDecode;
+        if (_RunningContext->Fec.has_value()) {
+          auto fecSession = std::make_shared<FecSession>(*_RunningContext->Fec);
+          fecEncode = std::make_shared<FecEncodeNode>(std::format("FecEnc[{}]", sessionTag), fecSession,
+                                                      _Executor, std::move(wireOut));
+          outboundSink = fecEncode;
+          fecDecode = std::make_shared<FecDecodeNode>(std::format("FecDec[{}]", sessionTag), fecSession,
+                                                      _Executor, std::move(innerInbound));
+          innerInbound = fecDecode;
+        }
+
+        std::shared_ptr<PipelineSink<Packet>> inboundTarget = std::move(innerInbound);
+        if (sessionFilter) {
+          inboundTarget = std::make_shared<FilterNode>(std::format("FilterRev[{}]", sessionTag),
+                                                       sessionFilter, std::move(inboundTarget), true);
+        }
+
+        if (fecEncode) {
+          auto errEnc = co_await _RunningContext->Graph->AttachWorker(fecEncode);
+          if (errEnc) {
+            BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach FEC encode worker: " << errEnc.message();
+            _Callbacks.OnEndpointStateChanged(session, TunnelState::Failed,
+                                              "Failed to attach FEC encode worker: " + errEnc.message());
+            co_return std::monostate{};
+          }
+        }
+        if (fecDecode) {
+          auto errDec = co_await _RunningContext->Graph->AttachWorker(fecDecode);
+          if (errDec) {
+            if (fecEncode) {
+              co_await _RunningContext->Graph->DetachWorker(fecEncode);
+            }
+            BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach FEC decode worker: " << errDec.message();
+            _Callbacks.OnEndpointStateChanged(session, TunnelState::Failed,
+                                              "Failed to attach FEC decode worker: " + errDec.message());
+            co_return std::monostate{};
+          }
         }
 
         auto err = co_await _RunningContext->Graph->AttachEndpoint(branchNode, inboundTarget);
         if (err) {
+          if (fecDecode) {
+            co_await _RunningContext->Graph->DetachWorker(fecDecode);
+          }
+          if (fecEncode) {
+            co_await _RunningContext->Graph->DetachWorker(fecEncode);
+          }
           BOOST_LOG_TRIVIAL(error) << GetName() << ": Failed to attach channel branch for " << data.Channel->GetName()
                                    << ": " << err.message();
           _Callbacks.OnEndpointStateChanged(session, TunnelState::Failed,
@@ -499,13 +591,16 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
         co_return VpnClientSession::ActionStarted{.Channel = data.Channel,
                                                   .BranchNode = std::move(branchNode),
                                                   .OutboundSink = std::move(outboundSink),
-                                                  .InboundTarget = std::move(inboundTarget)};
+                                                  .InboundTarget = std::move(inboundTarget),
+                                                  .FecEncodeWorker = std::move(fecEncode),
+                                                  .FecDecodeWorker = std::move(fecDecode)};
       },
   });
 
   if (session->State.IsState<VpnClientSession::State::kRunning>() && _RunningContext && _RunningContext->Graph) {
     if (auto errConstraint = _RunningContext->Graph->ResolveConstraints(); errConstraint) {
-      BOOST_LOG_TRIVIAL(error) << GetName() << ": Constraint resolution failed after session established: "
+      BOOST_LOG_TRIVIAL(error) << GetName()
+                               << ": Failed to resolve pipeline constraints after session start: "
                                << errConstraint.message();
     }
   }
@@ -521,6 +616,12 @@ auto VpnClient::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
   co_await session->State.Action(Overload{
       [&](C<VpnClientSession::State::kRunning>, auto& data) -> Omni::Fiber::Coroutine<VpnClientSession::ActionStopped> {
         co_await _RunningContext->Graph->DetachEndpoint(data.BranchNode);
+        if (data.FecEncodeWorker) {
+          co_await _RunningContext->Graph->DetachWorker(data.FecEncodeWorker);
+        }
+        if (data.FecDecodeWorker) {
+          co_await _RunningContext->Graph->DetachWorker(data.FecDecodeWorker);
+        }
         session->AccumulatedStats += data.BranchNode->GetTrafficStats();
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Starting, "");
         co_return VpnClientSession::ActionStopped{.Channel = data.Channel};
@@ -528,6 +629,12 @@ auto VpnClient::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
       [&](C<VpnClientSession::State::kStopping>,
           auto& data) -> Omni::Fiber::Coroutine<VpnClientSession::ActionStopped> {
         co_await _RunningContext->Graph->DetachEndpoint(data.BranchNode);
+        if (data.FecEncodeWorker) {
+          co_await _RunningContext->Graph->DetachWorker(data.FecEncodeWorker);
+        }
+        if (data.FecDecodeWorker) {
+          co_await _RunningContext->Graph->DetachWorker(data.FecDecodeWorker);
+        }
         session->AccumulatedStats += data.BranchNode->GetTrafficStats();
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Stopped, "");
         co_return VpnClientSession::ActionStopped{.Channel = data.Channel};
@@ -576,26 +683,13 @@ auto VpnClient::MigrateTun() -> Omni::Fiber::Coroutine<ErrorCode> {
 }
 
 auto VpnClient::Resolve(const ConnectionTracker::ConnectionKey& key) const -> std::optional<Interface::RoutingAction> {
-  auto tunnelPort = GetLocalPort();
-  if (!tunnelPort.has_value()) {
+  if (!_RunningContext.has_value() || !_RunningContext->Transport) {
     return std::nullopt;
   }
-  return std::visit(Overload{
-                        [&](const ConnectionTracker::Ip4UdpKey& udpKey) -> std::optional<Interface::RoutingAction> {
-                          if (udpKey.LocalPort == tunnelPort.value()) {
-                            return Interface::ByPassRoute{};
-                          }
-                          return std::nullopt;
-                        },
-                        [&](const ConnectionTracker::Ip6UdpKey& udpKey) -> std::optional<Interface::RoutingAction> {
-                          if (udpKey.LocalPort == tunnelPort.value()) {
-                            return Interface::ByPassRoute{};
-                          }
-                          return std::nullopt;
-                        },
-                        [](const auto&) -> std::optional<Interface::RoutingAction> { return std::nullopt; },
-                    },
-                    key);
+  if (_RunningContext->Transport->ShouldBypassConnection(key)) {
+    return Interface::ByPassRoute{};
+  }
+  return std::nullopt;
 }
 
 auto VpnClient::GetConnections() const -> std::vector<Interface::TrackedConnectionInfo> {
@@ -624,12 +718,13 @@ auto VpnClient::GetTrafficStats(const std::weak_ptr<VpnClientSession>& weak)
     case VpnClientSession::State::kRunning: {
       auto& data = session->State.GetData<VpnClientSession::State::kRunning>();
       return Interface::VpnTrafficStats{session->AccumulatedStats + data.BranchNode->GetTrafficStats(),
-                                        TunnelState::Running, data.Channel->GetRoundTripTime().count()};
+                                        TunnelState::Running, MuxTransport::QueryEndpointRoundTripTimeMs(data.Channel)};
     }
     case VpnClientSession::State::kStopping: {
       auto& data = session->State.GetData<VpnClientSession::State::kStopping>();
       return Interface::VpnTrafficStats{session->AccumulatedStats + data.BranchNode->GetTrafficStats(),
-                                        TunnelState::Stopping, data.Channel->GetRoundTripTime().count()};
+                                        TunnelState::Stopping,
+                                        MuxTransport::QueryEndpointRoundTripTimeMs(data.Channel)};
     }
     }
   }

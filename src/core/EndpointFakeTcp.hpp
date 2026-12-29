@@ -22,6 +22,7 @@
 #include "Coroutine.hpp"
 #include "Endpoint.hpp"
 #include "EndpointTcpPoolProtocol.hpp"
+#include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
 #include "Event.hpp"
 #include "Fiber.hpp"
@@ -103,13 +104,23 @@ public:
   [[nodiscard]] auto GetService() -> std::string override { return "great_hole_fake_tcp"; }
   [[nodiscard]] auto GetProtocol() -> Protocol override { return Protocol::Tcp; }
 
+  void SetChannelNotification(UdpDynMux::ChannelNotification& notification) { _Notification = notification; }
+
   [[nodiscard]] auto GetConfig() const noexcept -> const FakeTcpConfig& { return _Cfg; }
   [[nodiscard]] auto LocalIpHostOrder() const noexcept -> uint32_t { return _LocalIp; }
+  [[nodiscard]] auto LocalBoundPort() const noexcept -> std::optional<uint16_t> {
+    return _Cfg.LocalPort > 0U ? std::optional<uint16_t>(_Cfg.LocalPort) : std::nullopt;
+  }
+  [[nodiscard]] auto MatchesOuterTcpFlow(const boost::asio::ip::address& remoteAddr, uint16_t localPort,
+                                         uint16_t remotePort) const noexcept -> bool;
 
-  auto CreateChannel(std::vector<uint8_t> psk, FakeTcpChannelConfig chCfg = {})
+  auto CreateChannel(std::vector<uint8_t> psk, FakeTcpChannelConfig chCfg = {},
+                     UdpDynMux::ChannelNotificationTarget* target = nullptr)
       -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
   auto CreateChannel(std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-                     FakeTcpChannelConfig chCfg = {}) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
+                     FakeTcpChannelConfig chCfg = {}, UdpDynMux::ChannelNotificationTarget* target = nullptr)
+      -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
+  auto RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void>;
 
   // Optional direct virtual-wire hooks for deterministic packet-level inspection / drop / reorder tests
   void SetVirtualWireSender(VirtualWireFn senderFn) { _VirtualWireOut = std::move(senderFn); }
@@ -169,6 +180,7 @@ private:
   std::unordered_map<uint64_t, std::shared_ptr<ConnState>> _ConnMap;
   ReplayWindow _ReplayWindow;
 
+  std::reference_wrapper<UdpDynMux::ChannelNotification> _Notification = UdpDynMux::_NoopChannelNotification;
   uint16_t _NextIpId = 1;
   std::size_t _ActiveTarpits = 0;
   uint64_t _AuthFailures = 0;
@@ -181,7 +193,7 @@ class FakeTcp::Channel final : public Endpoint, public std::enable_shared_from_t
 
 public:
   Channel(FakeTcp& parent, std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-          FakeTcpChannelConfig cfg);
+          FakeTcpChannelConfig cfg, UdpDynMux::ChannelNotificationTarget* target = nullptr);
   ~Channel() override;
 
   Channel(const Channel&) = delete;
@@ -220,11 +232,14 @@ private:
   [[nodiscard]] auto AcquirePacket(std::size_t len, std::size_t headroom = 0) -> Packet;
   void ReleasePacket(Packet&& pkt) noexcept;
   void DeliverInnerRx(Packet&& pkt, bool wasOoo);
+  void NotifyReadyStateChanged();
 
   FakeTcp& _Parent;
   std::vector<uint8_t> _Psk;
   std::shared_ptr<ResolverEndpoint> _PeerResolver;
   FakeTcpChannelConfig _Cfg;
+  UdpDynMux::ChannelNotificationTarget* _Target = nullptr;
+  std::shared_ptr<Omni::Fiber::Event<void>> _StateWaiter;
 
   std::optional<std::pair<uint32_t, uint16_t>> _CachedPeer;
   uint64_t _CachedPeerMs = 0;

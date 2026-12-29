@@ -18,6 +18,7 @@
 #include "Coroutine.hpp"
 #include "Endpoint.hpp"
 #include "EndpointTcpPoolProtocol.hpp"
+#include "EndpointUdpDynMux.hpp"
 #include "ErrorCode.hpp"
 #include "Event.hpp"
 #include "Fiber.hpp"
@@ -51,13 +52,21 @@ public:
   [[nodiscard]] auto GetService() -> std::string override { return "great_hole_tcp_pool"; }
   [[nodiscard]] auto GetProtocol() -> Protocol override { return Protocol::Tcp; }
 
+  void SetChannelNotification(UdpDynMux::ChannelNotification& notification) { _Notification = notification; }
+
   [[nodiscard]] auto LocalEndpoint() const -> boost::asio::ip::tcp::endpoint;
+  [[nodiscard]] auto LocalBoundPort() const noexcept -> std::optional<uint16_t>;
+  [[nodiscard]] auto MatchesOuterTcpFlow(const boost::asio::ip::address& remoteAddr, uint16_t localPort,
+                                         uint16_t remotePort) const noexcept -> bool;
   [[nodiscard]] auto GetConfig() const noexcept -> const TcpPoolConfig& { return _Cfg; }
 
-  auto CreateChannel(std::vector<uint8_t> psk, TcpPoolChannelConfig chCfg = {})
+  auto CreateChannel(std::vector<uint8_t> psk, TcpPoolChannelConfig chCfg = {},
+                     UdpDynMux::ChannelNotificationTarget* target = nullptr)
       -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
   auto CreateChannel(std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-                     TcpPoolChannelConfig chCfg = {}) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
+                     TcpPoolChannelConfig chCfg = {}, UdpDynMux::ChannelNotificationTarget* target = nullptr)
+      -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
+  auto RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void>;
 
   [[nodiscard]] auto AuthFailures() const noexcept -> uint64_t { return _AuthFailures; }
   [[nodiscard]] auto TarpitActivations() const noexcept -> uint64_t { return _TarpitActivations; }
@@ -92,6 +101,7 @@ private:
   std::deque<std::shared_ptr<Cancel>> _HandshakeCancels;
   std::shared_ptr<Omni::Fiber::Fiber> _AcceptFiber;
 
+  std::reference_wrapper<UdpDynMux::ChannelNotification> _Notification = UdpDynMux::_NoopChannelNotification;
   uint64_t _AuthFailures = 0;
   uint64_t _TarpitActivations = 0;
   uint64_t _AcceptFiberSeq = 0;
@@ -103,7 +113,7 @@ class TcpPool::Channel final : public Endpoint, public std::enable_shared_from_t
 
 public:
   Channel(TcpPool& parent, std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-          TcpPoolChannelConfig cfg);
+          TcpPoolChannelConfig cfg, UdpDynMux::ChannelNotificationTarget* target = nullptr);
   ~Channel() override;
 
   Channel(const Channel&) = delete;
@@ -140,11 +150,14 @@ private:
   auto MaintenanceLoop() -> Omni::Fiber::Coroutine<void>;
 
   void DeliverRxPacket(std::span<const uint8_t> payload);
+  void NotifyReadyStateChanged();
 
   TcpPool& _Parent;
   std::vector<uint8_t> _Psk;
   std::shared_ptr<ResolverEndpoint> _PeerResolver;
   TcpPoolChannelConfig _Cfg;
+  UdpDynMux::ChannelNotificationTarget* _Target = nullptr;
+  std::shared_ptr<Omni::Fiber::Event<void>> _StateWaiter;
 
   std::optional<boost::asio::ip::tcp::endpoint> _CachedPeerEp;
   uint64_t _CachedPeerMs = 0;

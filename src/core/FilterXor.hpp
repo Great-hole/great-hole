@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdexcept>
 #include <vector>
 
 #include "Filter.hpp"
@@ -9,7 +10,11 @@ namespace gh {
 
 class FilterXor : public Filter {
 public:
-  explicit FilterXor(std::vector<char> key) : _Key(std::move(key)) {}
+  explicit FilterXor(std::vector<char> key) : _Key(std::move(key)) {
+    if (_Key.empty()) {
+      throw std::invalid_argument("FilterXor key must not be empty");
+    }
+  }
 
   auto Pipe(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<std::error_code> override {
     for (std::size_t i = 0; i < p._Length; ++i) {

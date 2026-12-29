@@ -10,6 +10,7 @@
 #include "LuaInterface.hpp"
 
 #include "EndpointUdpDynMux.hpp"
+#include "FecConfig.hpp"
 #include "InterfaceCommonTypes.hpp"
 
 namespace gh {
@@ -206,6 +207,7 @@ inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint>;
 auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<Packet>>;
 auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode>;
+auto ParseLuaFecConfig(lua_State* L, int index) -> FecConfig;
 void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot);
 
 void RegisterFec(lua_State* L, LuaInterface& interface);
