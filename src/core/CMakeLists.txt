@@ -19,7 +19,9 @@ foreach(suffix "" "-asan")
     EndpointNode.cpp
     FecNodes.cpp
     Filter.cpp
+    ChaCha20Poly1305.cpp
     EndpointFakeTcp.cpp
+    FilterChaCha20Poly1305.cpp
     EndpointTcpPool.cpp
     EndpointUdp.cpp
     MultiConnScheduler.cpp

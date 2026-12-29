@@ -66,6 +66,12 @@ auto ParsePoolConfig(lua_State* lua, int idx) -> TcpPoolConfig {
   }
   SafeCheckType(lua, idx, LUA_TTABLE);
   cfg.Bbr = ReadOptBool(lua, idx, "bbr", cfg.Bbr);
+  lua_getfield(lua, idx, "cipher");
+  if (!lua_isnil(lua, -1)) {
+    cfg.Cipher = ParseTransportCipher(SafeCheckString(lua, -1));
+  }
+  lua_pop(lua, 1);
+  cfg.ObfuscateLength = ReadOptBool(lua, idx, "obfuscate_length", cfg.ObfuscateLength);
   cfg.TarpitMinMs = ReadOptUint32(lua, idx, "tarpit_min_ms", cfg.TarpitMinMs);
   cfg.TarpitMaxMs = ReadOptUint32(lua, idx, "tarpit_max_ms", cfg.TarpitMaxMs);
   cfg.MaxTarpitConns =

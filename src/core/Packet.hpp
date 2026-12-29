@@ -50,7 +50,7 @@ public:
 
   [[nodiscard]] auto DataSize() const -> std::size_t { return _Length; }
   [[nodiscard]] auto FrontSpace() const -> std::size_t { return _Offset; }
-  [[nodiscard]] auto BackSpace() const -> std::size_t { return _Data.capacity() - _Offset - _Length; }
+  [[nodiscard]] auto BackSpace() const -> std::size_t { return (_Data.size() >= _Offset + _Length) ? (_Data.size() - _Offset - _Length) : 0; }
 
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
   auto Data() -> std::span<uint8_t> { return {_Data.data() + _Offset, _Length}; }

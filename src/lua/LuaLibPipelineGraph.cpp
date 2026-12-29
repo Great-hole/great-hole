@@ -311,7 +311,8 @@ auto FilterNodeNew(lua_State* L) -> int {
     next = CheckLuaPipelineNode(L, 3);
   }
 
-  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), filter, std::move(next));
+  bool reverse = (lua_gettop(L) >= 4 && !lua_isnil(L, 4)) ? (lua_toboolean(L, 4) != 0) : false;
+  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), filter, std::move(next), reverse);
   luaL_getmetatable(L, LuaPipelineNode::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;

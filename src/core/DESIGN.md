@@ -98,6 +98,12 @@ graph LR
 - **Declarative `IPv4TcpPacket` & Stateful 3-Way Handshake (`IPv4TcpPacket.hpp`)**: Builds and parses fixed 20-byte IPv4 (`DF=1`) and TCP headers via `PacketBuilder.hpp` with endian-neutral RFC 1071 checksums, realistic Linux `SYN` options (`MSS=1460`, `SACK_PERM`, `TS`, `WSCALE=10` for a 16 MB window), RFC 5961 sequence-validated `RST` handling, and mutual PSK `HmacSha256` authentication with 512-slot `ReplayWindow` and silent probe tarpitting.
 - **0-RTT Out-of-Order Direct Delivery & RFC 2018 SACK Hole-Patching (`EndpointFakeTcp.cpp`)**: Each TCP segment carries self-contained `[innerLen:2][frameType:1][payload]` frames. Out-of-order segments are validated, deduplicated against sorted disjoint `OooRanges`, and delivered immediately to `_RxQueue` (`OooDirectDeliveries`) without waiting for missing sequence holes, while emitting immediate `ACK + SACK` blocks (newest block first per RFC 2018) that trigger targeted single-segment `HolePatchRetransmits` alongside TLP/RTO tail recovery and RTT-inflation token-bucket pacing.
 
+### 2.4 Pure C++23 ChaCha20-Poly1305 AEAD (`FilterChaCha20Poly1305` & Frame-Level Length Obfuscation)
+
+- **Zero-Dependency Primitives (`ChaCha20Poly1305.hpp`, `TransportAuth.hpp`)**: Implements RFC 8439 IETF ChaCha20, 5-limb 64-bit Poly1305, AEAD `Seal`/`Open`, and RFC 5869 `HkdfSha256` without external crypto libraries.
+- **Bidirectional `Filter::PipeReverse` & `FilterChaCha20Poly1305`**: Extends `Filter` with `PipeReverse()` (invoked automatically by `FilterNode` when `reverse == true` across `graph:connect`, `VpnClient`, and `VpnServer`). `FilterChaCha20Poly1305` encapsulates each packet as `[epochSalt:4B][seq64:8B][ciphertext][tag:16B]` with an 8-epoch LRU 64-packet sliding anti-replay window, dropping tampered or replayed packets via non-critical `AppMinorErrorCategory::kPacketDropped`.
+- **Optional Frame-Level AEAD + Header/Length Obfuscation in `TcpPool` & `FakeTcp`**: When `Cipher == TransportCipher::kChaCha20Poly1305`, session keys and header-mask subkeys are derived via `HkdfSha256(psk, clientNonce || serverNonce, info)`. `TcpPool` encrypts super-records and XOR-masks the 5-byte outer header via a per-record ChaCha20 PRF mask; `FakeTcp` encrypts segment-aligned frames at deterministic 64-bit byte offsets `relSeq64` and XOR-masks the 2-byte frame length so **0-RTT out-of-order direct delivery** works without exposing plaintext length prefixes on the wire.
+
 ---
 
 ## 3. Dynamic UDP Multiplexing (`EndpointUdpDynMux`)

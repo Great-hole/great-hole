@@ -1242,7 +1242,7 @@ TEST(PipelineGraphTest, BatchAdapterNodeWrapsSingleAndChainedNodesWithHeadroomAn
       }
       co_return std::error_code{};
     }
-    [[nodiscard]] auto GetRequiredHeadroom(bool /*reverse*/ = false) const -> std::size_t { return _ReqHeadroom; }
+    [[nodiscard]] auto GetRequiredHeadroom(bool /*reverse*/ = false) const -> std::size_t override { return _ReqHeadroom; }
 
   private:
     std::size_t _ReqHeadroom;
@@ -1301,14 +1301,14 @@ TEST(PipelineGraphTest, BatchAdapterNodeWrapsSingleAndChainedNodesWithHeadroomAn
     EXPECT_FALSE(co_await graph->Start());
     EXPECT_FALSE(co_await graph->AttachEndpoint(epNode, std::static_pointer_cast<PipelineSink<std::span<Packet>>>(adapter)));
 
-    // Constraint propagated backwards through BatchAdapter -> f1 -> f2 -> BatchCollector -> BoundedBatchSink.
-    EXPECT_EQ(epNode->GetReadHeadroom(), 6U);
+    // Constraint propagated backwards through BatchAdapter -> f1(6) -> f2(6) -> BatchCollector -> BoundedBatchSink(6) = 18.
+    EXPECT_EQ(epNode->GetReadHeadroom(), 18U);
     EXPECT_EQ(collector->GetMaxOutBatchSize(), 2U);
 
     // Send 9 packets (bytes 1..9); even bytes (2,4,6,8) dropped -> 5 packets kept -> chunks [2, 2, 1].
     std::vector<Packet> batch;
     for (uint8_t i = 1; i <= 9; ++i) {
-      batch.push_back(MakePacket(i, 4, 6));
+      batch.push_back(MakePacket(i, 4, 18));
     }
     std::span<Packet> span{batch};
     Cancel cancel;

@@ -338,8 +338,8 @@ private:
 class BatchFilterNode final : public PipelineNodeBase, public PipelineSink<std::span<Packet>> {
 public:
   BatchFilterNode(std::string name, std::shared_ptr<Filter> filter,
-                  std::shared_ptr<PipelineSink<std::span<Packet>>> next)
-      : _Name(std::move(name)), _Filter(std::move(filter)), _Next(std::move(next)) {}
+                  std::shared_ptr<PipelineSink<std::span<Packet>>> next, bool reverse = false)
+      : _Name(std::move(name)), _Filter(std::move(filter)), _Next(std::move(next)), _Reverse(reverse) {}
   ~BatchFilterNode() override = default;
 
   BatchFilterNode(const BatchFilterNode&) = delete;
@@ -349,11 +349,59 @@ public:
 
   [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
   [[nodiscard]] auto GetNext() const -> std::shared_ptr<PipelineSink<std::span<Packet>>> { return _Next; }
+  [[nodiscard]] auto IsReverse() const -> bool { return _Reverse; }
   [[nodiscard]] auto GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> override {
     if (auto edge = MakePipelineEdge(_Next); edge.has_value()) {
       return {std::move(*edge)};
     }
     return {};
+  }
+
+  [[nodiscard]] auto GetRequiredInputConstraint(std::type_index inputType) const
+      -> std::optional<ConstraintBox> override {
+    if (inputType != std::type_index(typeid(std::span<Packet>))) {
+      return std::nullopt;
+    }
+    const std::size_t need = _Filter ? _Filter->GetRequiredHeadroom(_Reverse) : 0U;
+    if (need == 0U) {
+      return std::nullopt;
+    }
+    return ConstraintBox::Make<std::span<Packet>>(
+        PacketBatchConstraint{.PerPacket = PacketConstraint{.RequiredHeadroom = need}, .MaxBatchSize = 0});
+  }
+
+  [[nodiscard]] auto TranslateForwardConstraint(const std::optional<ConstraintBox>& input,
+                                                const PipelineEdgeInfo& outEdge) const
+      -> std::expected<ConstraintBox, ErrorCode> override {
+    if (!input.has_value() || outEdge.MessageType != std::type_index(typeid(std::span<Packet>))) {
+      return outEdge.MakeDefaultConstraint();
+    }
+    const std::size_t need = _Filter ? _Filter->GetRequiredHeadroom(_Reverse) : 0U;
+    auto batch = input->Get<std::span<Packet>>();
+    if (batch.PerPacket.AvailableHeadroom < need) {
+      return std::unexpected(Error(AppErrorCategory::kInvalidPacketReserved));
+    }
+    if (batch.PerPacket.AvailableHeadroom != std::numeric_limits<std::size_t>::max()) {
+      batch.PerPacket.AvailableHeadroom -= need;
+    }
+    return ConstraintBox::Make<std::span<Packet>>(batch);
+  }
+
+  [[nodiscard]] auto TranslateBackwardConstraint(const PipelineEdgeInfo& /*outEdge*/,
+                                                 const ConstraintBox& outConstraint,
+                                                 std::type_index inputType) const
+      -> std::expected<std::optional<ConstraintBox>, ErrorCode> override {
+    if (inputType != std::type_index(typeid(std::span<Packet>))) {
+      return std::nullopt;
+    }
+    const auto* batchPtr = outConstraint.TryGet<std::span<Packet>>();
+    if (batchPtr == nullptr) {
+      return std::nullopt;
+    }
+    auto batch = *batchPtr;
+    const std::size_t need = _Filter ? _Filter->GetRequiredHeadroom(_Reverse) : 0U;
+    batch.PerPacket.RequiredHeadroom += need;
+    return ConstraintBox::Make<std::span<Packet>>(batch);
   }
 
   auto OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge*/, const ConstraintBox& constraint)
@@ -375,7 +423,8 @@ public:
         if (cancel.IsTriggered()) {
           co_return Error(AppErrorCategory::kOperationAborted);
         }
-        auto errPipe = co_await _Filter->Pipe(batch[idx], cancel);
+        auto errPipe = _Reverse ? co_await _Filter->PipeReverse(batch[idx], cancel)
+                                : co_await _Filter->Pipe(batch[idx], cancel);
         if (errPipe) {
           if (errPipe == Error(AppErrorCategory::kOperationAborted)) {
             co_return errPipe;
@@ -404,6 +453,7 @@ private:
   std::string _Name;
   std::shared_ptr<Filter> _Filter;
   std::shared_ptr<PipelineSink<std::span<Packet>>> _Next;
+  bool _Reverse = false;
   std::atomic<std::size_t> _MaxOutBatchSize{0};
 };
 
