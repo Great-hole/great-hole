@@ -38,6 +38,19 @@ This document describes the internal architecture, template design patterns, con
   - Dynamically branched packet headers use `PacketComponentEnumMap` which matches the parsed enum value at runtime to corresponding `PacketComponentEnumMapEntry` types.
   - `PacketParser::operator()` delegates to `NextParserCaller`, which implements overloaded `operator()` methods disambiguated by template constraints (`requires (!std::same_as<NextComponent, PacketComponentEnd>)` and `requires std::same_as<ComponentEnd, PacketComponentEnd>`) to handle intermediate components, final targets, and early void exits.
 
+### 1.1 Cauchy GF(256) Reed-Solomon FEC Codec & Adaptive Redundancy
+
+- **Declarative Wire Framing (`FecProtocol.hpp`)**: All FEC frames share a big-endian `PacketBuilder.hpp` outer header (`[version:1][feedbackLoss:1][frameType:1]`, `kFecProtocolVersion = 1`) dispatched via `PacketComponentEnumMap`:
+  - `kSource` (`0x01`): `[seq:4][payloadLen:2][payload]` — systematic source shard emitted immediately without batching latency or wire zero-padding.
+  - `kRepair` (`0x02`): `[batchId:4][srcCount:1][repairIdx:1][stride:1][symbolSize:2][repairSymbol]` — self-describing Cauchy repair shard sized tightly to `max(payloadLen) + 2` for the batch and paced over `Tick()`.
+  - `kSmall` (`0x03`): `[smallSeq:4][copyIdx:1][payloadLen:2][payload]` — direct repeat path for small (`< 256` B) or oversized packets (`copyIdx == 0` immediate, `copyIdx > 0` paced).
+  - `kPing` (`0x04`) & `kFeedback` (`0x05`): Microsecond RTT probe and peer feedback (`[hasEcho:1][echoTimestampUs:8][burstLenX10:1][lossGen:1]`) emitted exclusively by the encoder and consumed silently by the decoder.
+- **Strictly MDS Cauchy Algebra (`RS256`)**: Repair rows use disjoint GF(256) Cauchy evaluation points `C[j][i] = inv((srcCount + j) ^ i)` over primitive polynomial `0x11D`, guaranteeing every square submatrix of `[I | C^T]` is invertible for all `srcCount + repairCount <= 256`.
+- **Raw Pre-Recovery Loss Tracking & Ring Invariants (`RsCodec`, `AdaptiveOverhead`, `FecSession`)**:
+  - Direct `kSource` arrivals are recorded in a 256-bit sliding bitmap (`kWireGrace = 32`) *before* FEC recovery so recovered losses never mask link degradation.
+  - `AdaptiveOverhead::ComputeFiniteBlockRepairs` combines exact Binomial-tail sizing with Markov burst-variance inflation (`B <= 2.5`), fast attack, 2 Hz slow decay, and optional `LossDeadband` suppression.
+  - Supports `1..8` staggered interleaving lanes, bounded `ReorderHoldMs` in-order gap holdback, 4096-slot source/repair rings with buffer pooling, 512-entry small-frame dedup, and unilateral peer-restart sequence resync.
+
 ---
 
 ## 2. Pipeline and Concurrency Model
@@ -66,6 +79,12 @@ graph LR
 - **Pure `EndpointNode`**: Contains no internal mutex or queue. `GetOutputSink()` caches a `std::weak_ptr<OutputSink>` (avoiding an `EndpointNode` ↔ `OutputSink` reference cycle). `RunWorker(Cancel& stop)` allocates `Packet(Packet::kCapacity, _ReadHeadroom.load(...))`, passes `stop` directly into `Endpoint::Read` / `PipelineSink<Packet>::Push`, holds an RAII `PipelineUsageCounter` guard, skips non-critical read errors, updates `TrafficStats`, and invokes `OnEof` on `kEndOfStream`.
 - **`FanInNode<Msg>` (`Direct` mode)**: Moves write serialization out of `EndpointNode` using a selectable `Omni::Fiber::Mutex` paired with `Omni::Fiber::Select` and `cancel.GetFiberCancelEvent()`. Exposes `Drain()` to wait for any in-flight downstream `Push()` to finish before stopping a replaced endpoint.
 - **`FanOutNode<Msg>` (Broadcast / Tee)**: Snapshots targets before iterating, clones messages via `MessageTraits<Msg>::Clone` (copying `Packet::_Mark` for `Packet`) to `N-1` secondary targets, passes the original message to the primary target, and optionally isolates secondary errors.
+- **Snapshot Derivation (`GetSnapshot()`)**: `PipelineGraph` does not maintain a parallel edge map; `GetSnapshot()` performs a BFS from each active `EndpointNode` worker's `GetReadTarget()` through `PipelineNode::GetDownstreamNodes()`, using a visited set and deduplicating `(From, To)` edges so the snapshot always matches live packet routing.
+- **Minimal Virtual Interface**: `PipelineNode` exposes `GetName()`, `Push(Packet&, Cancel&)`, and `GetDownstreamNodes()`; `GraphWorkerNode` exposes `GetWorkerName()` and `RunWorker(Cancel& stop)`. Concrete node classes (`EndpointNode`, `FanInNode`, `FanOutNode`, `FilterNode`, `TapNode`) handle their own control-plane APIs.
+- **Pure `EndpointNode`**: Contains no internal mutex or queue. `GetOutputSink()` caches a `std::weak_ptr<OutputSink>` (avoiding an `EndpointNode` ↔ `OutputSink` reference cycle). `RunWorker(Cancel& stop)` passes `stop` directly into `Endpoint::Read` / `PipelineNode::Push`, holds an RAII `PipelineUsageCounter` guard, skips non-critical read errors, updates `TrafficStats`, and invokes `OnEof` on `kEndOfStream`.
+- **`FanInNode` (`Direct` mode)**: Moves write serialization out of `EndpointNode` using a selectable `Omni::Fiber::Mutex` paired with `Omni::Fiber::Select` and `cancel.GetFiberCancelEvent()`. Exposes `Drain()` to wait for any in-flight downstream `Push()` to finish before stopping a replaced endpoint.
+- **`FecEncodeNode` & `FecDecodeNode` (`FecNodes.hpp`)**: Implement both `PipelineNode` and `GraphWorkerNode`. A `Select`-cancellable `Omni::Fiber::Mutex` serializes upstream `Push()` calls with `RunWorker()` `steady_timer` ticks (`stop.AsioSlot()()`) and downstream `_Output->Push()` forwarding, while `PipelineGraph::GetSnapshot()` traverses `GetDownstreamNodes()` from attached `PipelineNode` workers.
+- **`FanOutNode` (Broadcast / Tee)**: Snapshots targets before iterating, clones packets (including `Packet::_Mark`) to `N-1` secondary targets, passes the original packet to the primary target, and optionally isolates secondary errors.
 
 ### 2.2 Multi-Connection TCP Pool Transport (`EndpointTcpPool`, `TransportAuth`, `MultiConnScheduler`)
 
