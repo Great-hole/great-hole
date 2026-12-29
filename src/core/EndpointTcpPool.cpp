@@ -193,7 +193,67 @@ auto TcpPool::GetName() const -> std::string {
   return "TcpPool:client";
 }
 
+namespace {
+
+[[nodiscard]] auto NormalizeIpAddress(const boost::asio::ip::address& addr) noexcept -> boost::asio::ip::address {
+  if (addr.is_v6() && addr.to_v6().is_v4_mapped()) {
+    return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, addr.to_v6());
+  }
+  return addr;
+}
+
+[[nodiscard]] auto SameIpAddress(const boost::asio::ip::address& lhs, const boost::asio::ip::address& rhs) noexcept
+    -> bool {
+  return NormalizeIpAddress(lhs) == NormalizeIpAddress(rhs);
+}
+
+} // namespace
+
 auto TcpPool::LocalEndpoint() const -> boost::asio::ip::tcp::endpoint { return _Acceptor.local_endpoint(); }
+
+auto TcpPool::LocalBoundPort() const noexcept -> std::optional<uint16_t> {
+  if (!_HasListener || !_Acceptor.is_open()) {
+    return std::nullopt;
+  }
+  boost::system::error_code errCode;
+  const auto localEp = _Acceptor.local_endpoint(errCode);
+  if (errCode || localEp.port() == 0U) {
+    return std::nullopt;
+  }
+  return localEp.port();
+}
+
+auto TcpPool::MatchesOuterTcpFlow(const boost::asio::ip::address& remoteAddr, uint16_t localPort,
+                                  uint16_t remotePort) const noexcept -> bool {
+  if (const auto boundPort = LocalBoundPort(); boundPort.has_value() && *boundPort == localPort) {
+    return true;
+  }
+  for (const auto& channel : _Channels) {
+    if (!channel) {
+      continue;
+    }
+    if (channel->_CachedPeerEp.has_value() && channel->_CachedPeerEp->port() == remotePort &&
+        SameIpAddress(channel->_CachedPeerEp->address(), remoteAddr)) {
+      return true;
+    }
+    for (const auto& slot : channel->_Slots) {
+      if (!slot || slot->Closed || !slot->Socket.is_open()) {
+        continue;
+      }
+      boost::system::error_code ecLocal;
+      const auto sockLocal = slot->Socket.local_endpoint(ecLocal);
+      if (!ecLocal && sockLocal.port() == localPort) {
+        return true;
+      }
+      boost::system::error_code ecRemote;
+      const auto sockRemote = slot->Socket.remote_endpoint(ecRemote);
+      if (!ecRemote && sockRemote.port() == remotePort && SameIpAddress(sockRemote.address(), remoteAddr)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 void TcpPool::TuneTcpSocket(boost::asio::ip::tcp::socket& sock, bool enableBbr, int recvBuf, int sendBuf) {
   if (!sock.is_open()) {
@@ -312,19 +372,21 @@ auto TcpPool::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return ErrorCode{};
 }
 
-auto TcpPool::CreateChannel(std::vector<uint8_t> psk, TcpPoolChannelConfig chCfg)
+auto TcpPool::CreateChannel(std::vector<uint8_t> psk, TcpPoolChannelConfig chCfg,
+                            UdpDynMux::ChannelNotificationTarget* target)
     -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
-  co_return co_await CreateChannel(std::move(psk), nullptr, chCfg);
+  co_return co_await CreateChannel(std::move(psk), nullptr, chCfg, target);
 }
 
 auto TcpPool::CreateChannel(std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-                            TcpPoolChannelConfig chCfg) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
+                            TcpPoolChannelConfig chCfg, UdpDynMux::ChannelNotificationTarget* target)
+    -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
   if (psk.size() < kMinTransportPskSize) {
     throw std::invalid_argument("TcpPool::CreateChannel: PSK must be at least 16 bytes");
   }
-  auto reply = co_await RunInService([this, psk = std::move(psk), resolver = std::move(resolver),
-                                      chCfg]() mutable -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
-    auto channel = std::make_shared<Channel>(*this, std::move(psk), std::move(resolver), chCfg);
+  auto reply = co_await RunInService([this, psk = std::move(psk), resolver = std::move(resolver), chCfg,
+                                      target]() mutable -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>> {
+    auto channel = std::make_shared<Channel>(*this, std::move(psk), std::move(resolver), chCfg, target);
     auto err = co_await channel->Start();
     if (err) {
       throw std::system_error(err, "TcpPool::Channel start failed");
@@ -336,6 +398,19 @@ auto TcpPool::CreateChannel(std::vector<uint8_t> psk, std::shared_ptr<ResolverEn
     throw std::system_error(Error(AppErrorCategory::kOperationAborted), "TcpPool stopped during CreateChannel");
   }
   co_return reply.value();
+}
+
+auto TcpPool::RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void> {
+  if (!channel) {
+    co_return;
+  }
+  (void)co_await RunInService([this, ch = std::move(channel)]() -> Omni::Fiber::Coroutine<void> {
+    const auto removed = std::erase(_Channels, ch);
+    if (removed > 0U &&
+        (ch->GetState() == ServiceBase::State::kRunning || ch->GetState() == ServiceBase::State::kStarting)) {
+      co_await ch->Stop();
+    }
+  });
 }
 
 auto TcpPool::AcceptLoop() -> Omni::Fiber::Coroutine<void> {
@@ -600,9 +675,16 @@ auto TcpPool::HandleAcceptedSocket(boost::asio::ip::tcp::socket sock) -> Omni::F
 // ==================== TcpPool::Channel ====================
 
 TcpPool::Channel::Channel(TcpPool& parent, std::vector<uint8_t> psk, std::shared_ptr<ResolverEndpoint> resolver,
-                          TcpPoolChannelConfig cfg)
-    : _Parent(parent), _Psk(std::move(psk)), _PeerResolver(std::move(resolver)), _Cfg(cfg) {
+                          TcpPoolChannelConfig cfg, UdpDynMux::ChannelNotificationTarget* target)
+    : _Parent(parent), _Psk(std::move(psk)), _PeerResolver(std::move(resolver)), _Cfg(cfg), _Target(target) {
   _Cfg.Conns = std::clamp<std::size_t>(_Cfg.Conns, 1U, 32U);
+}
+
+void TcpPool::Channel::NotifyReadyStateChanged() {
+  if (_StateWaiter) {
+    auto waiter = std::exchange(_StateWaiter, nullptr);
+    waiter->Fire();
+  }
 }
 
 TcpPool::Channel::~Channel() = default;
@@ -627,7 +709,35 @@ auto TcpPool::Channel::DoWork() -> Omni::Fiber::Coroutine<void> {
     }
   }
 
-  co_await _Service.value()._Stop.GetFiberCancelEvent();
+  bool notifiedEstablished = false;
+  while (!_Service.value()._Stop.IsTriggered()) {
+    if (_Target != nullptr) {
+      const bool readyNow = (GetStatsSnapshot().ReadyConns > 0U);
+      if (readyNow && !notifiedEstablished) {
+        notifiedEstablished = true;
+        co_await _Parent._Notification.get().OnChannelEstablished(*_Target);
+        continue;
+      }
+      if (!readyNow && notifiedEstablished) {
+        notifiedEstablished = false;
+        co_await _Parent._Notification.get().OnChannelClosed(*_Target);
+        continue;
+      }
+    }
+
+    auto waiter = std::make_shared<Omni::Fiber::Event<void>>();
+    _StateWaiter = waiter;
+    if (_Target != nullptr && ((GetStatsSnapshot().ReadyConns > 0U) != notifiedEstablished)) {
+      _StateWaiter.reset();
+      continue;
+    }
+    (void)co_await Omni::Fiber::Select(
+        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), []() -> void {}),
+        Omni::Fiber::SelectPair(*waiter, []() -> void {}));
+    if (_StateWaiter == waiter) {
+      _StateWaiter.reset();
+    }
+  }
 
   const auto slotsCopy = _Slots;
   for (const auto& slot : slotsCopy) {
@@ -638,6 +748,11 @@ auto TcpPool::Channel::DoWork() -> Omni::Fiber::Coroutine<void> {
   if (_RxWaiter) {
     auto waiter = std::exchange(_RxWaiter, nullptr);
     waiter->Fire();
+  }
+
+  if (_Target != nullptr && notifiedEstablished) {
+    notifiedEstablished = false;
+    co_await _Parent._Notification.get().OnChannelClosed(*_Target);
   }
 
   co_await fiber.WaitAll();
@@ -669,6 +784,7 @@ void TcpPool::Channel::AttachServerSlot(std::shared_ptr<ConnSlot> slot) {
     }
   }
   _Slots.push_back(slot);
+  NotifyReadyStateChanged();
   auto& workFib = _WorkFiber->get();
   ReapFinishedFibers(workFib, _DynamicFibers);
   _DynamicFibers.push_back(
@@ -920,6 +1036,7 @@ auto TcpPool::Channel::ClientSlotLoop(std::size_t slotIdx) -> Omni::Fiber::Corou
     slot->LastRxMs = nowMs;
     slot->LastTxMs = nowMs;
     slot->Ready = true;
+    NotifyReadyStateChanged();
 
     std::array<uint8_t, 8> pingTs{};
     WriteU64BE(pingTs, MonoNanos());
@@ -927,6 +1044,7 @@ auto TcpPool::Channel::ClientSlotLoop(std::size_t slotIdx) -> Omni::Fiber::Corou
 
     co_await SlotReadLoop(slot);
     CloseSlot(slot);
+    NotifyReadyStateChanged();
 
     if (!_Service.value()._Stop.IsTriggered()) {
       ++_Reconnects;
@@ -1244,8 +1362,12 @@ void TcpPool::Channel::DeliverRxPacket(std::span<const uint8_t> payload) {
 
 auto TcpPool::Channel::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
   while (_RxQueue.empty()) {
-    if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+    if (cancel.IsTriggered()) {
       co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    if (!_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+      packet._Length = 0;
+      co_return Error(AppErrorCategory::kEndOfStream);
     }
     auto waiter = std::make_shared<Omni::Fiber::Event<void>>();
     _RxWaiter = waiter;
@@ -1359,6 +1481,7 @@ auto TcpPool::Channel::SlotReadLoop(std::shared_ptr<ConnSlot> slot) -> Omni::Fib
     }
   }
   CloseSlot(slot);
+  NotifyReadyStateChanged();
 }
 
 auto TcpPool::Channel::MaintenanceLoop() -> Omni::Fiber::Coroutine<void> {

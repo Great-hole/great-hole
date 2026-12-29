@@ -12,6 +12,7 @@ namespace gh {
 inline constexpr std::size_t kSha256DigestSize = 32;
 inline constexpr std::size_t kTransportNonceSize = 24;
 inline constexpr std::size_t kMinTransportPskSize = 16;
+inline constexpr std::size_t kMaxTransportPskSize = 64;
 
 enum class TransportCipher : uint8_t {
   kNone = 0,

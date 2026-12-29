@@ -7,15 +7,26 @@
 
 #include "Asio.hpp"
 #include "Cancel.hpp"
+#include "ChaCha20Poly1305.hpp"
 #include "Coroutine.hpp"
+#include "EndpointFakeTcp.hpp"
 #include "EndpointNode.hpp"
+#include "EndpointTcpPool.hpp"
 #include "EndpointTunSplitIp.hpp"
 #include "EndpointUdpDynMux.hpp"
+#include "EventQueue.hpp"
+#include "FecConfig.hpp"
 #include "Filter.hpp"
+#include "FilterChaCha20Poly1305.hpp"
 #include "GetCurrentOmniFiber.hpp"
+#include "MuxTransport.hpp"
 #include "PipelineGraph.hpp"
 #include "ResolverStaticEndpoint.hpp"
+#include "RoutingModeForTests.hpp"
+#include "Select.hpp"
+#include "SelectPair.hpp"
 #include "Utils.hpp"
+#include "VpnClient.hpp"
 #include "VpnServer.hpp"
 
 using namespace gh;
@@ -52,7 +63,9 @@ TEST(VpnServerTest, ConstructorStoresFiltersAndAppliesThem) {
   auto udpDynMux = std::make_shared<UdpDynMux>(io.get_executor());
   int filterCounter = 0;
   auto mockFilter = std::make_shared<MockFilter>(filterCounter);
-  auto vpnServer = std::make_shared<VpnServer>(tunSplit, udpDynMux, mockFilter);
+  std::shared_ptr<Filter> filter = mockFilter;
+
+  auto vpnServer = std::make_shared<VpnServer>(tunSplit, udpDynMux, filter);
 
   bool testPassed = false;
 
@@ -187,10 +200,11 @@ TEST(VpnServerTest, EndToEndBidirectionalRouting) {
 
     auto serverSnapshot = vpnServer->GetPipelineGraph();
     EXPECT_TRUE(serverSnapshot.has_value());
-    if (serverSnapshot.has_value()) {
-      EXPECT_EQ(serverSnapshot->Workers.size(), 2U);
-      EXPECT_EQ(serverSnapshot->Edges.size(), 2U);
+    if (!serverSnapshot.has_value()) {
+      co_return;
     }
+    EXPECT_EQ(serverSnapshot->Workers.size(), 2U);
+    EXPECT_EQ(serverSnapshot->Edges.size(), 2U);
 
     boost::asio::posix::stream_descriptor clientStack(io.get_executor(), fdsClient[1]);
     boost::asio::posix::stream_descriptor serverStack(io.get_executor(), fdsServer[1]);
@@ -274,6 +288,469 @@ TEST(VpnServerTest, EndToEndBidirectionalRouting) {
     co_await current.WaitAll();
 
     clientStack.close();
+    serverStack.close();
+    testPassed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(testPassed);
+}
+
+namespace {
+
+class NoopVpnCallbacks final : public Interface::DataPlaneCallbacks {
+public:
+  void OnVpnStateChanged(Interface::TunnelState /*state*/, const std::string& /*reason*/) override {}
+  void OnEndpointStateChanged(Interface::VpnEndpoint /*endpoint*/, Interface::TunnelState /*state*/,
+                              const std::string& /*reason*/) override {}
+};
+
+class QueueEndpoint final : public Endpoint {
+public:
+  explicit QueueEndpoint(std::string name) : _Name(std::move(name)) {}
+  ~QueueEndpoint() override = default;
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+
+  auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    while (_ReadQueue.IsEmpty()) {
+      if (cancel.IsTriggered()) {
+        co_return Error(AppErrorCategory::kOperationAborted);
+      }
+      auto [cancelFired, queueFired] =
+          co_await Omni::Fiber::Select(Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
+                                       Omni::Fiber::SelectPair(_ReadQueue, [] -> void {}));
+      (void)queueFired;
+      if (cancelFired) {
+        co_return Error(AppErrorCategory::kOperationAborted);
+      }
+    }
+    packet = _ReadQueue.PopFront();
+    co_return ErrorCode{};
+  }
+
+  auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    Packet copy(packet.DataSize());
+    std::ranges::copy(packet.Data(), copy.Data().begin());
+    _WriteQueue.Push(std::move(copy));
+    co_return ErrorCode{};
+  }
+
+  void PushInboundFromOs(Packet packet) { _ReadQueue.Push(std::move(packet)); }
+
+  auto PopOutboundToOs(Cancel& cancel) -> Omni::Fiber::Coroutine<Packet> {
+    while (_WriteQueue.IsEmpty()) {
+      if (cancel.IsTriggered()) {
+        co_return Packet();
+      }
+      auto [cancelFired, queueFired] =
+          co_await Omni::Fiber::Select(Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
+                                       Omni::Fiber::SelectPair(_WriteQueue, [] -> void {}));
+      (void)queueFired;
+      if (cancelFired) {
+        co_return Packet();
+      }
+    }
+    co_return _WriteQueue.PopFront();
+  }
+
+protected:
+  auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+  auto DoWork() -> Omni::Fiber::Coroutine<void> override { co_await _Service.value()._Stop.GetFiberCancelEvent(); }
+  auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+
+private:
+  std::string _Name;
+  Omni::Fiber::EventQueue<Packet> _ReadQueue;
+  Omni::Fiber::EventQueue<Packet> _WriteQueue;
+};
+
+class PairedCarrierEndpoint final : public Endpoint {
+public:
+  explicit PairedCarrierEndpoint(std::string name) : _Name(std::move(name)) {}
+  ~PairedCarrierEndpoint() override = default;
+
+  void LinkPeer(std::weak_ptr<PairedCarrierEndpoint> peer) { _Peer = std::move(peer); }
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+
+  auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    while (_Rx.IsEmpty()) {
+      if (cancel.IsTriggered()) {
+        co_return Error(AppErrorCategory::kOperationAborted);
+      }
+      auto [cancelFired, queueFired] =
+          co_await Omni::Fiber::Select(Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), [] -> void {}),
+                                       Omni::Fiber::SelectPair(_Rx, [] -> void {}));
+      (void)queueFired;
+      if (cancelFired) {
+        co_return Error(AppErrorCategory::kOperationAborted);
+      }
+    }
+    packet = _Rx.PopFront();
+    co_return ErrorCode{};
+  }
+
+  auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    if (auto peer = _Peer.lock()) {
+      Packet copy(packet.DataSize());
+      std::ranges::copy(packet.Data(), copy.Data().begin());
+      peer->_Rx.Push(std::move(copy));
+    }
+    co_return ErrorCode{};
+  }
+
+private:
+  std::string _Name;
+
+protected:
+  auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+  auto DoWork() -> Omni::Fiber::Coroutine<void> override { co_await _Service.value()._Stop.GetFiberCancelEvent(); }
+  auto DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> override { co_return ErrorCode{}; }
+
+private:
+  std::weak_ptr<PairedCarrierEndpoint> _Peer;
+  Omni::Fiber::EventQueue<Packet> _Rx;
+};
+
+auto MakeUdpPayloadBytes(uint16_t srcPort, uint16_t dstPort, std::string_view text) -> std::string {
+  const auto totalLen = static_cast<uint16_t>(8U + text.size());
+  std::string out(totalLen, '\0');
+  out[0] = static_cast<char>((srcPort >> 8U) & 0xFFU);
+  out[1] = static_cast<char>(srcPort & 0xFFU);
+  out[2] = static_cast<char>((dstPort >> 8U) & 0xFFU);
+  out[3] = static_cast<char>(dstPort & 0xFFU);
+  out[4] = static_cast<char>((totalLen >> 8U) & 0xFFU);
+  out[5] = static_cast<char>(totalLen & 0xFFU);
+  std::copy(text.begin(), text.end(), out.begin() + 8);
+  return out;
+}
+
+} // namespace
+
+TEST(VpnServerTest, EndToEndVpnServerAndVpnClientOverTcpPoolWithAeadAndFec) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager fiberManager(executor);
+
+  int fdsServer[2];
+  ASSERT_GE(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fdsServer), 0);
+
+  std::array<uint8_t, 32> psk32{};
+  for (std::size_t idx = 0; idx < psk32.size(); ++idx) {
+    psk32.at(idx) = static_cast<uint8_t>(0x11U + idx);
+  }
+  std::array<uint8_t, kChaCha20KeySize> aeadKey{};
+  for (std::size_t idx = 0; idx < aeadKey.size(); ++idx) {
+    aeadKey.at(idx) = static_cast<uint8_t>(0x88U + idx);
+  }
+
+  const auto clientIpV6 = boost::asio::ip::make_address_v6("fd00::101");
+  const auto serverIpV6 = boost::asio::ip::make_address_v6("fd00::1");
+  const auto clientIpV4 = boost::asio::ip::make_address_v4("10.88.0.2");
+  const auto serverIpV4 = boost::asio::ip::make_address_v4("10.88.0.1");
+
+  NoopVpnCallbacks callbacks;
+  std::shared_ptr<VpnClientSession> activeSession;
+  bool testPassed = false;
+
+  fiberManager.SpawnRoot("TestRoot", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto tunServer = std::make_shared<EndpointTunSplitIp>(io.get_executor(), "server_tun_ext", fdsServer[0]);
+    EXPECT_FALSE(co_await tunServer->Start());
+
+    TcpPoolConfig poolCfg{};
+    poolCfg.Cipher = TransportCipher::kChaCha20Poly1305;
+    TcpPoolChannelConfig chCfg{};
+    chCfg.Conns = 2;
+
+    auto tcpServer = std::make_shared<TcpPool>(
+        io.get_executor(), boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0), poolCfg);
+    EXPECT_FALSE(co_await tcpServer->Start());
+    const uint16_t port = tcpServer->LocalEndpoint().port();
+
+    FecConfig fecCfg{};
+    fecCfg.Overhead = 0.25F;
+    fecCfg.MaxOverhead = 0.25F;
+    fecCfg.TimeoutMs = 5;
+    fecCfg.MaxBatch = 4;
+
+    auto serverTransport = std::make_shared<TcpPoolMuxTransport>(tcpServer, chCfg);
+    auto serverFilter = std::make_shared<FilterChaCha20Poly1305>(aeadKey);
+    auto vpnServer = std::make_shared<VpnServer>(tunServer, serverTransport,
+                                                 serverFilter, fecCfg);
+    co_await vpnServer->RegisterPeer(std::span<const uint8_t>(psk32), {clientIpV6, MapToV6(clientIpV4)});
+    EXPECT_FALSE(co_await vpnServer->Start());
+
+    auto clientOsTun = std::make_shared<QueueEndpoint>("ClientTun");
+    auto tcpClient = std::make_shared<TcpPool>(io.get_executor(), poolCfg);
+    auto clientTransport = std::make_shared<TcpPoolMuxTransport>(tcpClient, chCfg);
+    auto clientFilter = std::make_shared<FilterChaCha20Poly1305>(aeadKey);
+
+    auto mode = std::make_unique<RoutingModeForTests>(
+        [&](const ConnectionTracker::ConnectionKey&) -> std::optional<ConnectionTracker::Selector::Action> {
+          if (activeSession) {
+            return ConnectionTracker::Selector::Action(
+                std::make_unique<VpnClient::Mark>(VpnClient::Mark::RouteVia{activeSession}));
+          }
+          return ConnectionTracker::Selector::Action(std::make_unique<VpnClient::Mark>(VpnClient::Mark::Discard{}));
+        });
+    mode->PushEndpoint(clientOsTun);
+
+    auto vpnClient = std::make_shared<VpnClient>(io.get_executor(), callbacks);
+    VpnClient::TunnelOptions clientOpts{};
+    clientOpts.Transport = clientTransport;
+    clientOpts.CustomFilter = clientFilter;
+    clientOpts.Fec = fecCfg;
+    EXPECT_FALSE(co_await vpnClient->StartWithOptions(std::move(mode), std::move(clientOpts)));
+
+    auto sessionWeak = vpnClient->AddEndpoint(std::span<const uint8_t>(psk32), std::format("127.0.0.1:{}", port));
+    activeSession = sessionWeak.lock();
+    EXPECT_NE(activeSession, nullptr);
+    if (!activeSession) {
+      co_return;
+    }
+    co_await vpnClient->StartEndpoint(sessionWeak);
+
+    // Wait for both VpnClient session and VpnServer session (4 workers: tun + transport + fec_enc + fec_dec)
+    for (int iter = 0; iter < 200; ++iter) {
+      const auto snap = vpnServer->GetPipelineGraph();
+      if (activeSession->State.IsState<VpnClientSession::State::kRunning>() && snap.has_value() &&
+          snap->Workers.size() == 4U) {
+        break;
+      }
+      boost::asio::steady_timer waitTimer(io.get_executor());
+      waitTimer.expires_after(std::chrono::milliseconds(5));
+      co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+
+    const auto serverSnap = vpnServer->GetPipelineGraph();
+    EXPECT_TRUE(serverSnap.has_value());
+    if (!serverSnap.has_value()) {
+      co_return;
+    }
+    EXPECT_EQ(serverSnap->Workers.size(), 4U);
+
+    boost::asio::posix::stream_descriptor serverStack(io.get_executor(), fdsServer[1]);
+    Cancel cancelObj;
+
+    // 1. IPv4 UDP round-trip: VpnClient -> VpnServer -> VpnClient
+    {
+      const auto udpReq = MakeUdpPayloadBytes(31000, 32000, "TcpPool-AEAD-FEC-V4-Req");
+      auto pktReq = CreateIPv4Packet(clientIpV4, serverIpV4, udpReq);
+      pktReq.Data()[9] = 17; // IPPROTO_UDP for ConnectionTracker
+      clientOsTun->PushInboundFromOs(std::move(pktReq));
+
+      Packet serverGot;
+      auto [errR, nRead] =
+          co_await serverStack.async_read_some(boost::asio::mutable_buffer(serverGot), Omni::Fiber::AsioUseFiber);
+      EXPECT_FALSE(errR);
+      serverGot._Length = nRead;
+      EXPECT_EQ(serverGot.DataSize(), 20U + udpReq.size());
+      const std::string gotBody(reinterpret_cast<const char*>(serverGot.Data().data() + 28), udpReq.size() - 8U);
+      EXPECT_EQ(gotBody, "TcpPool-AEAD-FEC-V4-Req");
+
+      const auto udpResp = MakeUdpPayloadBytes(32000, 31000, "TcpPool-AEAD-FEC-V4-Ack");
+      auto pktResp = CreateIPv4Packet(serverIpV4, clientIpV4, udpResp);
+      pktResp.Data()[9] = 17;
+      auto [errW, nWritten] =
+          co_await serverStack.async_write_some(boost::asio::const_buffer(pktResp), Omni::Fiber::AsioUseFiber);
+      (void)nWritten;
+      EXPECT_FALSE(errW);
+
+      Packet clientGot = co_await clientOsTun->PopOutboundToOs(cancelObj);
+      EXPECT_EQ(clientGot.DataSize(), 20U + udpResp.size());
+      const std::string ackBody(reinterpret_cast<const char*>(clientGot.Data().data() + 28), udpResp.size() - 8U);
+      EXPECT_EQ(ackBody, "TcpPool-AEAD-FEC-V4-Ack");
+    }
+
+    // 2. IPv6 UDP round-trip: VpnClient -> VpnServer -> VpnClient
+    {
+      const auto udpReq6 = MakeUdpPayloadBytes(41000, 42000, "TcpPool-AEAD-FEC-V6-Req");
+      auto pktReq6 = CreateIPv6Packet(clientIpV6, serverIpV6, udpReq6);
+      pktReq6.Data()[6] = 17; // IPPROTO_UDP
+      clientOsTun->PushInboundFromOs(std::move(pktReq6));
+
+      Packet serverGot6;
+      auto [errR6, nRead6] =
+          co_await serverStack.async_read_some(boost::asio::mutable_buffer(serverGot6), Omni::Fiber::AsioUseFiber);
+      EXPECT_FALSE(errR6);
+      serverGot6._Length = nRead6;
+      EXPECT_EQ(serverGot6.DataSize(), 40U + udpReq6.size());
+
+      const auto udpResp6 = MakeUdpPayloadBytes(42000, 41000, "TcpPool-AEAD-FEC-V6-Ack");
+      auto pktResp6 = CreateIPv6Packet(serverIpV6, clientIpV6, udpResp6);
+      pktResp6.Data()[6] = 17;
+      auto [errW6, nWritten6] =
+          co_await serverStack.async_write_some(boost::asio::const_buffer(pktResp6), Omni::Fiber::AsioUseFiber);
+      (void)nWritten6;
+      EXPECT_FALSE(errW6);
+
+      Packet clientGot6 = co_await clientOsTun->PopOutboundToOs(cancelObj);
+      EXPECT_EQ(clientGot6.DataSize(), 40U + udpResp6.size());
+      const std::string ackBody6(reinterpret_cast<const char*>(clientGot6.Data().data() + 48), udpResp6.size() - 8U);
+      EXPECT_EQ(ackBody6, "TcpPool-AEAD-FEC-V6-Ack");
+    }
+
+    // 3. Dynamic peer unregistration tears down all 4 server session workers cleanly
+    co_await vpnClient->Stop();
+    co_await vpnServer->UnregisterPeer(std::span<const uint8_t>(psk32));
+    const auto emptySnap = vpnServer->GetPipelineGraph();
+    EXPECT_TRUE(emptySnap.has_value());
+    if (emptySnap.has_value()) {
+      EXPECT_EQ(emptySnap->Workers.size(), 0U);
+    }
+
+    co_await vpnServer->Stop();
+    co_await tcpServer->Stop();
+    co_await tunServer->Stop();
+    serverStack.close();
+    testPassed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(VpnServerTest, EndToEndVpnServerOverFakeTcpCarrierWithFec) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager fiberManager(executor);
+
+  int fdsServer[2];
+  ASSERT_GE(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fdsServer), 0);
+
+  std::array<uint8_t, 32> psk32{};
+  for (std::size_t idx = 0; idx < psk32.size(); ++idx) {
+    psk32.at(idx) = static_cast<uint8_t>(0x55U + idx);
+  }
+
+  const auto clientIpV4 = boost::asio::ip::make_address_v4("10.99.0.2");
+  const auto serverIpV4 = boost::asio::ip::make_address_v4("10.99.0.1");
+
+  NoopVpnCallbacks callbacks;
+  std::shared_ptr<VpnClientSession> activeSession;
+  bool testPassed = false;
+
+  fiberManager.SpawnRoot("TestRoot", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto tunServer = std::make_shared<EndpointTunSplitIp>(io.get_executor(), "server_tun_ext", fdsServer[0]);
+    EXPECT_FALSE(co_await tunServer->Start());
+
+    auto serverWire = std::make_shared<PairedCarrierEndpoint>("ServerFakeWire");
+    auto clientWire = std::make_shared<PairedCarrierEndpoint>("ClientFakeWire");
+    serverWire->LinkPeer(clientWire);
+    clientWire->LinkPeer(serverWire);
+    EXPECT_FALSE(co_await serverWire->Start());
+
+    FakeTcpConfig serverCfg{};
+    serverCfg.LocalIp = "198.51.100.1";
+    serverCfg.LocalPort = 9443;
+    serverCfg.Cipher = TransportCipher::kChaCha20Poly1305;
+
+    FakeTcpConfig clientCfg{};
+    clientCfg.LocalIp = "198.51.100.2";
+    clientCfg.LocalPort = 0;
+    clientCfg.Cipher = TransportCipher::kChaCha20Poly1305;
+
+    FakeTcpChannelConfig chCfg{};
+    chCfg.Conns = 2;
+
+    auto fakeServer = std::make_shared<FakeTcp>(io.get_executor(), serverWire, serverCfg);
+    EXPECT_FALSE(co_await fakeServer->Start());
+
+    FecConfig fecCfg{};
+    fecCfg.Overhead = 0.25F;
+    fecCfg.MaxOverhead = 0.25F;
+    fecCfg.TimeoutMs = 5;
+    fecCfg.MaxBatch = 4;
+
+    auto serverTransport = std::make_shared<FakeTcpMuxTransport>(fakeServer, chCfg);
+    auto vpnServer =
+        std::make_shared<VpnServer>(tunServer, serverTransport, nullptr, fecCfg);
+    co_await vpnServer->RegisterPeer(std::span<const uint8_t>(psk32), {MapToV6(clientIpV4)});
+    EXPECT_FALSE(co_await vpnServer->Start());
+
+    auto clientOsTun = std::make_shared<QueueEndpoint>("FakeClientTun");
+    auto fakeClient = std::make_shared<FakeTcp>(io.get_executor(), clientWire, clientCfg);
+    auto clientTransport = std::make_shared<FakeTcpMuxTransport>(fakeClient, chCfg, clientWire);
+
+    auto mode = std::make_unique<RoutingModeForTests>(
+        [&](const ConnectionTracker::ConnectionKey&) -> std::optional<ConnectionTracker::Selector::Action> {
+          if (activeSession) {
+            return ConnectionTracker::Selector::Action(
+                std::make_unique<VpnClient::Mark>(VpnClient::Mark::RouteVia{activeSession}));
+          }
+          return ConnectionTracker::Selector::Action(std::make_unique<VpnClient::Mark>(VpnClient::Mark::Discard{}));
+        });
+    mode->PushEndpoint(clientOsTun);
+
+    auto vpnClient = std::make_shared<VpnClient>(io.get_executor(), callbacks);
+    VpnClient::TunnelOptions clientOpts{};
+    clientOpts.Transport = clientTransport;
+    clientOpts.CustomFilter = nullptr;
+    clientOpts.Fec = fecCfg;
+    EXPECT_FALSE(co_await vpnClient->StartWithOptions(std::move(mode), std::move(clientOpts)));
+
+    auto sessionWeak = vpnClient->AddEndpoint(std::span<const uint8_t>(psk32), "198.51.100.1:9443");
+    activeSession = sessionWeak.lock();
+    EXPECT_NE(activeSession, nullptr);
+    if (!activeSession) {
+      co_return;
+    }
+    co_await vpnClient->StartEndpoint(sessionWeak);
+
+    for (int iter = 0; iter < 200; ++iter) {
+      const auto snap = vpnServer->GetPipelineGraph();
+      if (activeSession->State.IsState<VpnClientSession::State::kRunning>() && snap.has_value() &&
+          snap->Workers.size() == 4U) {
+        break;
+      }
+      boost::asio::steady_timer waitTimer(io.get_executor());
+      waitTimer.expires_after(std::chrono::milliseconds(5));
+      co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+
+    boost::asio::posix::stream_descriptor serverStack(io.get_executor(), fdsServer[1]);
+    Cancel cancelObj;
+
+    const auto udpReq = MakeUdpPayloadBytes(51000, 52000, "FakeTcp-VpnServer-FEC-Req");
+    auto pktReq = CreateIPv4Packet(clientIpV4, serverIpV4, udpReq);
+    pktReq.Data()[9] = 17;
+    clientOsTun->PushInboundFromOs(std::move(pktReq));
+
+    Packet serverGot;
+    auto [errR, nRead] =
+        co_await serverStack.async_read_some(boost::asio::mutable_buffer(serverGot), Omni::Fiber::AsioUseFiber);
+    EXPECT_FALSE(errR);
+    serverGot._Length = nRead;
+    EXPECT_EQ(serverGot.DataSize(), 20U + udpReq.size());
+
+    const auto udpResp = MakeUdpPayloadBytes(52000, 51000, "FakeTcp-VpnServer-FEC-Ack");
+    auto pktResp = CreateIPv4Packet(serverIpV4, clientIpV4, udpResp);
+    pktResp.Data()[9] = 17;
+    auto [errW, nWritten] =
+        co_await serverStack.async_write_some(boost::asio::const_buffer(pktResp), Omni::Fiber::AsioUseFiber);
+    (void)nWritten;
+    EXPECT_FALSE(errW);
+
+    Packet clientGot = co_await clientOsTun->PopOutboundToOs(cancelObj);
+    EXPECT_EQ(clientGot.DataSize(), 20U + udpResp.size());
+    const std::string ackBody(reinterpret_cast<const char*>(clientGot.Data().data() + 28), udpResp.size() - 8U);
+    EXPECT_EQ(ackBody, "FakeTcp-VpnServer-FEC-Ack");
+
+    co_await vpnClient->Stop();
+    co_await vpnServer->Stop();
+    co_await fakeServer->Stop();
+    co_await serverWire->Stop();
+    co_await tunServer->Stop();
     serverStack.close();
     testPassed = true;
     co_return;

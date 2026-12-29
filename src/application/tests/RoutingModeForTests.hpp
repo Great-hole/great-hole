@@ -36,7 +36,9 @@ public:
 
   void PushEndpoint(std::shared_ptr<Endpoint> endpoint) { _Endpoints.push(std::move(endpoint)); }
   void PushUdpDynMux(std::shared_ptr<UdpDynMux> udpDynMux) { _UdpDynMuxes.push(std::move(udpDynMux)); }
+  void PushMuxTransport(std::shared_ptr<MuxTransport> transport) { _Transports.push(std::move(transport)); }
   void SetFilter(std::shared_ptr<Filter> filter) { _Filter = std::move(filter); }
+  void SetFecConfig(std::optional<FecConfig> fecCfg) { _FecConfig = fecCfg; }
 
   auto CreateEndpoint(boost::asio::any_io_executor /*executor*/) -> std::shared_ptr<Endpoint> override {
     if (_Endpoints.empty()) {
@@ -56,7 +58,20 @@ public:
     return RoutingMode::CreateUdpDynMux(std::move(executor));
   }
 
-  auto CreateFilter(std::vector<char> /*encryptionKey*/) -> std::shared_ptr<Filter> override { return _Filter; }
+  auto CreateMuxTransport(boost::asio::any_io_executor executor) -> std::shared_ptr<MuxTransport> override {
+    if (!_Transports.empty()) {
+      auto transport = std::move(_Transports.front());
+      _Transports.pop();
+      return transport;
+    }
+    return RoutingMode::CreateMuxTransport(std::move(executor));
+  }
+
+  auto CreateFilter(std::vector<char> /*encryptionKey*/) -> std::shared_ptr<Filter> override {
+    return _Filter;
+  }
+
+  auto CreateFecConfig() -> std::optional<FecConfig> override { return _FecConfig; }
 
   auto SelectOutput(const ConnectionTracker::ConnectionKey& key)
       -> std::optional<ConnectionTracker::Selector::Action> override {
@@ -80,7 +95,9 @@ public:
 private:
   std::queue<std::shared_ptr<Endpoint>> _Endpoints;
   std::queue<std::shared_ptr<UdpDynMux>> _UdpDynMuxes;
+  std::queue<std::shared_ptr<MuxTransport>> _Transports;
   std::shared_ptr<Filter> _Filter;
+  std::optional<FecConfig> _FecConfig;
   SelectOutputCallback _SelectOutput;
   SelectInputCallback _SelectInput;
 };

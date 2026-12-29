@@ -23,10 +23,13 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.filter_loss(opts)` -> `Filter` (`FilterLossSimulator`, `opts`: `{ pattern = 0..6 | string, rate = float, rate2 = float, burst = int, seed = int, drop_control_frames = bool }`).
 
 ### VPN Server
-- `hole.vpn_server(tun_split, udp_dyn_mux [, filter])` -> `VpnServer`
+- `hole.vpn_server(tun_split, transport [, filters [, fec]])` -> `VpnServer`
+  - `transport`: `UdpDynMux`, `TcpPool`, or `FakeTcp`
+  - `filters` (optional): `{ filter1, filter2, ... }` or `nil` (e.g. `hole.filter_chacha20_poly1305(key32)`)
+  - `fec` (optional): `FecSession` userdata or FEC configuration table (`{ overhead = 0.25, algo = "ewma_dynamic", ... }`)
   - `vpn:start()` / `vpn:stop()`
-  - `vpn:register_peer(psk16, { ip1, ip2, ... })`
-  - `vpn:unregister_peer(psk16)`
+  - `vpn:register_peer(psk, { ip1, ip2, ... })` (`psk`: 16..64 bytes)
+  - `vpn:unregister_peer(psk)` (`psk`: 16..64 bytes)
   - `vpn:as_udp_dyn_mux_channel_notification()`
   - `vpn:snapshot()` -> `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } } | nil`
 

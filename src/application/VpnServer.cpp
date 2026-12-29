@@ -2,39 +2,72 @@
 
 #include <format>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 #include <boost/asio/ip/address_v6.hpp>
 #include <boost/log/trivial.hpp>
 
+#include "FecCodec.hpp"
+#include "FecNodes.hpp"
 #include "PipelineNode.hpp"
+#include "TransportAuth.hpp"
 
 namespace gh {
 
 VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<UdpDynMux> udpDynMux,
-                     std::shared_ptr<Filter> filter)
-    : _TunSplit(std::move(tunSplit)), _UdpDynMux(std::move(udpDynMux)), _Filter(std::move(filter)) {
-  _UdpDynMux->SetChannelNotification(*this);
+                     std::shared_ptr<Filter> filter, std::optional<FecConfig> fecConfig)
+    : VpnServer(std::move(tunSplit),
+                udpDynMux ? std::shared_ptr<MuxTransport>(std::make_shared<UdpDynMuxMuxTransport>(std::move(udpDynMux)))
+                          : nullptr,
+                std::move(filter), fecConfig) {}
+
+VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<MuxTransport> transport,
+                     std::shared_ptr<Filter> filter, std::optional<FecConfig> fecConfig)
+    : _TunSplit(std::move(tunSplit)), _Transport(std::move(transport)), _Filter(std::move(filter)),
+      _FecConfig(fecConfig) {
+  if (_Transport) {
+    _Transport->SetChannelNotification(*this);
+  }
 }
 
-VpnServer::~VpnServer() {}
+VpnServer::~VpnServer() {
+  if (_Transport) {
+    _Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
+  }
+}
 
 auto VpnServer::RegisterPeer(const UdpDynMux::PskType& psk, const std::vector<boost::asio::ip::address_v6>& ips)
     -> Omni::Fiber::Coroutine<void> {
-  auto endpoint = std::make_shared<Endpoint>(psk, ips);
-  _Endpoints[psk] = endpoint;
-  if (_State == State::kRunning && _UdpDynMux) {
-    endpoint->UdpChannel = co_await _UdpDynMux->CreateChannel(psk, *endpoint);
+  co_await RegisterPeer(std::span<const uint8_t>(psk), ips);
+}
+
+auto VpnServer::RegisterPeer(std::span<const uint8_t> psk, const std::vector<boost::asio::ip::address_v6>& ips)
+    -> Omni::Fiber::Coroutine<void> {
+  if (psk.size() < kMinTransportPskSize || psk.size() > kMaxTransportPskSize) {
+    throw std::invalid_argument("VpnServer::RegisterPeer: PSK must be 16..64 bytes");
+  }
+  std::vector<uint8_t> pskKey(psk.begin(), psk.end());
+  auto endpoint = std::make_shared<PeerSession>(pskKey, ips);
+  _Endpoints[pskKey] = endpoint;
+  if (_State == State::kRunning && _Transport) {
+    endpoint->TransportChannel = co_await _Transport->CreateMuxChannel(endpoint->Psk, *endpoint);
   }
   co_return;
 }
 
 auto VpnServer::UnregisterPeer(const UdpDynMux::PskType& psk) -> Omni::Fiber::Coroutine<void> {
-  if (auto iterator = _Endpoints.find(psk); iterator != _Endpoints.end()) {
+  co_await UnregisterPeer(std::span<const uint8_t>(psk));
+}
+
+auto VpnServer::UnregisterPeer(std::span<const uint8_t> psk) -> Omni::Fiber::Coroutine<void> {
+  std::vector<uint8_t> pskKey(psk.begin(), psk.end());
+  if (auto iterator = _Endpoints.find(pskKey); iterator != _Endpoints.end()) {
     auto endpoint = std::move(iterator->second);
     _Endpoints.erase(iterator);
-    if (_State == State::kRunning && _UdpDynMux && endpoint->UdpChannel) {
-      co_await _UdpDynMux->RemoveChannel(endpoint->UdpChannel);
+    if (_State == State::kRunning && _Transport && endpoint->TransportChannel) {
+      co_await _Transport->RemoveMuxChannel(endpoint->TransportChannel);
+      endpoint->TransportChannel.reset();
     }
   }
   co_return;
@@ -48,22 +81,35 @@ auto VpnServer::GetPipelineGraph() const -> std::optional<Interface::GraphSnapsh
 }
 
 auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> {
-  auto& endpoint = dynamic_cast<VpnServer::Endpoint&>(target);
-  BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel established: " << endpoint.UdpChannel->GetName();
+  if (_State != State::kRunning) {
+    co_return;
+  }
+  auto& endpoint = dynamic_cast<VpnServer::PeerSession&>(target);
+  const auto chName = endpoint.TransportChannel ? endpoint.TransportChannel->GetName() : std::string("unknown");
+  BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel established: " << chName;
   co_await RunInService([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
-    if (!_Graph) {
+    if (!_Graph || !endpoint.TransportChannel) {
       co_return;
     }
 
-    if (endpoint.TunNode || endpoint.UdpNode || endpoint.TunChannel) {
+    if (endpoint.TunNode || endpoint.TransportNode || endpoint.FecEncodeWorker || endpoint.FecDecodeWorker ||
+        endpoint.TunChannel) {
       BOOST_LOG_TRIVIAL(warning) << "VpnServer: Client session already exists, cleaning up old session";
       if (endpoint.TunNode) {
         co_await _Graph->DetachEndpoint(endpoint.TunNode);
         endpoint.TunNode.reset();
       }
-      if (endpoint.UdpNode) {
-        co_await _Graph->DetachEndpoint(endpoint.UdpNode);
-        endpoint.UdpNode.reset();
+      if (endpoint.TransportNode) {
+        co_await _Graph->DetachEndpoint(endpoint.TransportNode);
+        endpoint.TransportNode.reset();
+      }
+      if (endpoint.FecEncodeWorker) {
+        co_await _Graph->DetachWorker(endpoint.FecEncodeWorker);
+        endpoint.FecEncodeWorker.reset();
+      }
+      if (endpoint.FecDecodeWorker) {
+        co_await _Graph->DetachWorker(endpoint.FecDecodeWorker);
+        endpoint.FecDecodeWorker.reset();
       }
       if (endpoint.TunChannel) {
         co_await _TunSplit->RemoveChannel(endpoint.TunChannel);
@@ -78,57 +124,120 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
       co_return;
     }
 
+    const auto transportName = endpoint.TransportChannel->GetName();
     BOOST_LOG_TRIVIAL(info) << "VpnServer: Attaching bidirectional session nodes to PipelineGraph";
     auto tunNode = std::make_shared<EndpointNode>(tunChannel, std::format("VpnServer:tun[{}]", tunChannel->GetName()));
-    auto udpNode = std::make_shared<EndpointNode>(endpoint.UdpChannel,
-                                                  std::format("VpnServer:udp[{}]", endpoint.UdpChannel->GetName()));
+    auto transportNode = std::make_shared<EndpointNode>(endpoint.TransportChannel,
+                                                        std::format("VpnServer:transport[{}]", transportName));
 
-    std::shared_ptr<PipelineSink<Packet>> tunToUdp = udpNode->GetOutputSink();
-    std::shared_ptr<PipelineSink<Packet>> udpToTun = tunNode->GetOutputSink();
+    std::shared_ptr<PipelineSink<Packet>> wireOut = transportNode->GetOutputSink();
     if (_Filter) {
-      tunToUdp = std::make_shared<FilterNode>(std::format("VpnServer:filter-out[{}]", endpoint.UdpChannel->GetName()),
-                                              _Filter, std::move(tunToUdp));
-      udpToTun = std::make_shared<FilterNode>(std::format("VpnServer:filter-in[{}]", endpoint.UdpChannel->GetName()),
-                                              _Filter, std::move(udpToTun));
+      wireOut = std::make_shared<FilterNode>(std::format("VpnServer:filter-out[{}]", transportName), _Filter, std::move(wireOut), false);
     }
 
-    auto errTun = co_await _Graph->AttachEndpoint(tunNode, std::move(tunToUdp));
+    std::shared_ptr<PipelineSink<Packet>> tunToTransport = wireOut;
+    std::shared_ptr<FecEncodeNode> fecEncode;
+    std::shared_ptr<FecDecodeNode> fecDecode;
+    if (_FecConfig.has_value() && _Transport) {
+      auto fecSession = std::make_shared<FecSession>(*_FecConfig);
+      const auto exec = _Transport->GetResolveFor().GetExecutor();
+      fecEncode = std::make_shared<FecEncodeNode>(std::format("VpnServer:fec-enc[{}]", transportName), fecSession, exec,
+                                                  std::move(wireOut));
+      tunToTransport = fecEncode;
+      fecDecode = std::make_shared<FecDecodeNode>(std::format("VpnServer:fec-dec[{}]", transportName), fecSession, exec,
+                                                  tunNode->GetOutputSink());
+    }
+
+    std::shared_ptr<PipelineSink<Packet>> transportToTun =
+        fecDecode ? std::static_pointer_cast<PipelineSink<Packet>>(fecDecode) : tunNode->GetOutputSink();
+    if (_Filter) {
+      transportToTun = std::make_shared<FilterNode>(std::format("VpnServer:filter-in[{}]", transportName), _Filter,
+                                                    std::move(transportToTun), true);
+    }
+
+    if (fecEncode) {
+      auto errEnc = co_await _Graph->AttachWorker(fecEncode);
+      if (errEnc) {
+        BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach FEC encode worker: " << errEnc.message();
+        co_await _TunSplit->RemoveChannel(tunChannel);
+        co_return;
+      }
+    }
+    if (fecDecode) {
+      auto errDec = co_await _Graph->AttachWorker(fecDecode);
+      if (errDec) {
+        BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach FEC decode worker: " << errDec.message();
+        if (fecEncode) {
+          co_await _Graph->DetachWorker(fecEncode);
+        }
+        co_await _TunSplit->RemoveChannel(tunChannel);
+        co_return;
+      }
+    }
+
+    auto errTun = co_await _Graph->AttachEndpoint(tunNode, std::move(tunToTransport));
     if (errTun) {
       BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach tun endpoint node: " << errTun.message();
+      if (fecDecode) {
+        co_await _Graph->DetachWorker(fecDecode);
+      }
+      if (fecEncode) {
+        co_await _Graph->DetachWorker(fecEncode);
+      }
       co_await _TunSplit->RemoveChannel(tunChannel);
       co_return;
     }
 
-    auto errUdp = co_await _Graph->AttachEndpoint(udpNode, std::move(udpToTun));
-    if (errUdp) {
-      BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach udp endpoint node: " << errUdp.message();
+    auto errTransport = co_await _Graph->AttachEndpoint(transportNode, std::move(transportToTun));
+    if (errTransport) {
+      BOOST_LOG_TRIVIAL(error) << "VpnServer: Failed to attach transport endpoint node: " << errTransport.message();
       co_await _Graph->DetachEndpoint(tunNode);
+      if (fecDecode) {
+        co_await _Graph->DetachWorker(fecDecode);
+      }
+      if (fecEncode) {
+        co_await _Graph->DetachWorker(fecEncode);
+      }
       co_await _TunSplit->RemoveChannel(tunChannel);
       co_return;
     }
 
     endpoint.TunChannel = std::move(tunChannel);
     endpoint.TunNode = std::move(tunNode);
-    endpoint.UdpNode = std::move(udpNode);
+    endpoint.TransportNode = std::move(transportNode);
+    endpoint.FecEncodeWorker = std::move(fecEncode);
+    endpoint.FecDecodeWorker = std::move(fecDecode);
   });
 }
 
 auto VpnServer::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) -> Omni::Fiber::Coroutine<void> {
-  auto& endpoint = dynamic_cast<VpnServer::Endpoint&>(target);
-  BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel closed: " << endpoint.UdpChannel->GetName();
+  if (_State != State::kRunning && _State != State::kStopping) {
+    co_return;
+  }
+  auto& endpoint = dynamic_cast<VpnServer::PeerSession&>(target);
+  const auto chName = endpoint.TransportChannel ? endpoint.TransportChannel->GetName() : std::string("unknown");
+  BOOST_LOG_TRIVIAL(info) << "VpnServer: client channel closed: " << chName;
   co_await RunInService([this, &endpoint]() mutable -> Omni::Fiber::Coroutine<void> {
-    if (endpoint.TunNode || endpoint.UdpNode) {
+    if (endpoint.TunNode || endpoint.TransportNode || endpoint.FecEncodeWorker || endpoint.FecDecodeWorker) {
       BOOST_LOG_TRIVIAL(info) << "VpnServer: Cleaning up disconnected client session";
       if (_Graph) {
         if (endpoint.TunNode) {
           co_await _Graph->DetachEndpoint(endpoint.TunNode);
         }
-        if (endpoint.UdpNode) {
-          co_await _Graph->DetachEndpoint(endpoint.UdpNode);
+        if (endpoint.TransportNode) {
+          co_await _Graph->DetachEndpoint(endpoint.TransportNode);
+        }
+        if (endpoint.FecEncodeWorker) {
+          co_await _Graph->DetachWorker(endpoint.FecEncodeWorker);
+        }
+        if (endpoint.FecDecodeWorker) {
+          co_await _Graph->DetachWorker(endpoint.FecDecodeWorker);
         }
       }
       endpoint.TunNode.reset();
-      endpoint.UdpNode.reset();
+      endpoint.TransportNode.reset();
+      endpoint.FecEncodeWorker.reset();
+      endpoint.FecDecodeWorker.reset();
     }
     if (endpoint.TunChannel) {
       co_await _TunSplit->RemoveChannel(endpoint.TunChannel);
@@ -138,7 +247,9 @@ auto VpnServer::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
 }
 
 auto VpnServer::GetName() const -> std::string {
-  return std::format("VpnServer:[{}-{}]", _UdpDynMux->GetName(), _TunSplit->GetName());
+  const std::string transportName = _Transport ? _Transport->GetName() : "none";
+  const std::string tunName = _TunSplit ? _TunSplit->GetName() : "none";
+  return std::format("VpnServer:[{}-{}]", transportName, tunName);
 }
 
 auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
@@ -149,16 +260,16 @@ auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_return err;
   }
 
-  if (_UdpDynMux) {
+  if (_Transport) {
     for (auto const& [psk, endpoint] : _Endpoints) {
-      endpoint->UdpChannel = co_await _UdpDynMux->CreateChannel(psk, *endpoint);
+      (void)psk;
+      endpoint->TransportChannel = co_await _Transport->CreateMuxChannel(endpoint->Psk, *endpoint);
     }
   }
   co_return ErrorCode{};
 }
 
 auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
-  // Cleanup all sessions on stop
   BOOST_LOG_TRIVIAL(info) << "VpnServer: Stopping all client sessions";
   if (_Graph) {
     co_await _Graph->Stop();
@@ -166,11 +277,18 @@ auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   }
 
   for (auto& [psk, endpoint] : _Endpoints) {
+    (void)psk;
     endpoint->TunNode.reset();
-    endpoint->UdpNode.reset();
+    endpoint->TransportNode.reset();
+    endpoint->FecEncodeWorker.reset();
+    endpoint->FecDecodeWorker.reset();
     if (endpoint->TunChannel) {
       co_await _TunSplit->RemoveChannel(endpoint->TunChannel);
       endpoint->TunChannel.reset();
+    }
+    if (_Transport && endpoint->TransportChannel) {
+      co_await _Transport->RemoveMuxChannel(endpoint->TransportChannel);
+      endpoint->TransportChannel.reset();
     }
   }
 
