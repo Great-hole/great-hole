@@ -22,8 +22,14 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.filter_xor(key)` -> `Filter` (XOR key must be at least 32 bytes).
 - `hole.filter_loss(opts)` -> `Filter` (`FilterLossSimulator`, `opts`: `{ pattern = 0..6 | string, rate = float, rate2 = float, burst = int, seed = int, drop_control_frames = bool }`).
 
+### Telemetry & Bounded CSV Stats Logger
+- `hole.stats_logger([opts])` (alias `hole.fec_stats([opts])`) -> `TunnelStatsLogger` (usable both standalone via `:start()`/`:stop()` and as a `GraphWorkerNode` via `graph:attach_worker(stats)` or `graph:connect_fec(..., { stats = stats })`)
+  - `opts`: `{ enabled = true, interval_ms = 60000, sys_interval_ms = 10000, csv = true, csv_dir = "/var/log/great-hole/stats", prefix = "tunnel-stats", sys_interface = "", keep_days = 7, max_file_mb = 8, max_total_mb = 64, min_free_mb = 256, event_log = true, ring_entries = 3600 }`
+  - `stats:watch(target)` (`FecSession` | `FecEncodeNode` | `FecDecodeNode` | `EndpointNode` | `Endpoint` | `TcpPool` | `FakeTcp` | `VpnServer`)
+  - `stats:sample_now()` / `stats:flush()` / `stats:snapshot()` (alias `stats:stats()`)
+
 ### VPN Server
-- `hole.vpn_server(tun_split, transport [, filters [, fec]])` -> `VpnServer`
+- `hole.vpn_server(tun_split, transport [, filters [, fec [, stats_logger]]])` -> `VpnServer`
   - `transport`: `UdpDynMux`, `TcpPool`, or `FakeTcp`
   - `filters` (optional): `{ filter1, filter2, ... }` or `nil` (e.g. `hole.filter_chacha20_poly1305(key32)`)
   - `fec` (optional): `FecSession` userdata or FEC configuration table (`{ overhead = 0.25, algo = "ewma_dynamic", ... }`)

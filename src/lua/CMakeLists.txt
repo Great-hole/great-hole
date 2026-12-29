@@ -35,6 +35,7 @@ foreach(suffix "" "-asan")
     LuaLibUdp.cpp
     LuaLibUdpDynMux.cpp
     LuaLibUdpMux.cpp
+    LuaLibStats.cpp
     LuaLibTunSplitIp.cpp
     LuaLibVpnServer.cpp
   )

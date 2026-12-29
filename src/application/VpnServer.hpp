@@ -23,6 +23,7 @@
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "RpcServiceBase.hpp"
+#include "TunnelStatsLogger.hpp"
 
 namespace gh {
 
@@ -31,7 +32,8 @@ public:
   VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<UdpDynMux> udpDynMux,
             std::shared_ptr<Filter> filter = {}, std::optional<FecConfig> fecConfig = std::nullopt);
   VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<MuxTransport> transport,
-            std::shared_ptr<Filter> filter = {}, std::optional<FecConfig> fecConfig = std::nullopt);
+            std::shared_ptr<Filter> filter = {}, std::optional<FecConfig> fecConfig = std::nullopt,
+            std::shared_ptr<TunnelStatsLogger> statsLogger = nullptr);
   ~VpnServer() override;
 
   VpnServer(const VpnServer&) = delete;
@@ -48,6 +50,10 @@ public:
   auto UnregisterPeer(const UdpDynMux::PskType& psk) -> Omni::Fiber::Coroutine<void>;
   auto UnregisterPeer(std::span<const uint8_t> psk) -> Omni::Fiber::Coroutine<void>;
 
+  void SetStatsLogger(std::shared_ptr<TunnelStatsLogger> statsLogger);
+  [[nodiscard]] auto GetStatsLogger() const noexcept -> const std::shared_ptr<TunnelStatsLogger>& {
+    return _StatsLogger;
+  }
   [[nodiscard]] auto GetPipelineGraph() const -> std::optional<Interface::GraphSnapshot>;
 
 protected:
@@ -67,6 +73,7 @@ private:
     std::shared_ptr<EndpointTunSplitIp::Channel> TunChannel;
     std::shared_ptr<EndpointNode> TunNode;
     std::shared_ptr<EndpointNode> TransportNode;
+    std::shared_ptr<FecSession> FecSessionPtr;
     std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
     std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
@@ -75,6 +82,7 @@ private:
   std::shared_ptr<MuxTransport> _Transport;
   std::shared_ptr<Filter> _Filter;
   std::optional<FecConfig> _FecConfig;
+  std::shared_ptr<TunnelStatsLogger> _StatsLogger;
   std::shared_ptr<PipelineGraph> _Graph;
 
   std::map<std::vector<uint8_t>, std::shared_ptr<PeerSession>> _Endpoints;

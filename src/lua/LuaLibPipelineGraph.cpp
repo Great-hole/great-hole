@@ -16,6 +16,7 @@
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "PipelineRoutingNodes.hpp"
+#include "TunnelStatsLogger.hpp"
 
 namespace gh {
 
@@ -72,6 +73,9 @@ auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWo
   }
   if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
     return *epNode;
+  }
+  if (auto* stats = LuaTunnelStatsLogger::TryGet(L, index)) {
+    return *stats;
   }
   throw std::runtime_error("expected graph worker node");
 }

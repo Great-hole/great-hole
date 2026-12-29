@@ -23,11 +23,22 @@ VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_p
                 std::move(filter), fecConfig) {}
 
 VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<MuxTransport> transport,
-                     std::shared_ptr<Filter> filter, std::optional<FecConfig> fecConfig)
+                     std::shared_ptr<Filter> filter, std::optional<FecConfig> fecConfig,
+                     std::shared_ptr<TunnelStatsLogger> statsLogger)
     : _TunSplit(std::move(tunSplit)), _Transport(std::move(transport)), _Filter(std::move(filter)),
-      _FecConfig(fecConfig) {
+      _FecConfig(fecConfig), _StatsLogger(std::move(statsLogger)) {
   if (_Transport) {
     _Transport->SetChannelNotification(*this);
+    if (_StatsLogger) {
+      _StatsLogger->WatchMuxTransport(_Transport);
+    }
+  }
+}
+
+void VpnServer::SetStatsLogger(std::shared_ptr<TunnelStatsLogger> statsLogger) {
+  _StatsLogger = std::move(statsLogger);
+  if (_StatsLogger && _Transport) {
+    _StatsLogger->WatchMuxTransport(_Transport);
   }
 }
 
@@ -111,6 +122,7 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
         co_await _Graph->DetachWorker(endpoint.FecDecodeWorker);
         endpoint.FecDecodeWorker.reset();
       }
+      endpoint.FecSessionPtr.reset();
       if (endpoint.TunChannel) {
         co_await _TunSplit->RemoveChannel(endpoint.TunChannel);
         endpoint.TunChannel.reset();
@@ -136,10 +148,11 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
     }
 
     std::shared_ptr<PipelineSink<Packet>> tunToTransport = wireOut;
+    std::shared_ptr<FecSession> fecSession;
     std::shared_ptr<FecEncodeNode> fecEncode;
     std::shared_ptr<FecDecodeNode> fecDecode;
     if (_FecConfig.has_value() && _Transport) {
-      auto fecSession = std::make_shared<FecSession>(*_FecConfig);
+      fecSession = std::make_shared<FecSession>(*_FecConfig);
       const auto exec = _Transport->GetResolveFor().GetExecutor();
       fecEncode = std::make_shared<FecEncodeNode>(std::format("VpnServer:fec-enc[{}]", transportName), fecSession, exec,
                                                   std::move(wireOut));
@@ -202,9 +215,18 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
       co_return;
     }
 
+    if (_StatsLogger) {
+      _StatsLogger->WatchEndpointNode(tunNode);
+      _StatsLogger->WatchEndpoint(endpoint.TransportChannel);
+      if (fecSession) {
+        _StatsLogger->WatchFecSession(fecSession);
+      }
+    }
+
     endpoint.TunChannel = std::move(tunChannel);
     endpoint.TunNode = std::move(tunNode);
     endpoint.TransportNode = std::move(transportNode);
+    endpoint.FecSessionPtr = std::move(fecSession);
     endpoint.FecEncodeWorker = std::move(fecEncode);
     endpoint.FecDecodeWorker = std::move(fecDecode);
   });
@@ -236,6 +258,7 @@ auto VpnServer::OnChannelClosed(UdpDynMux::ChannelNotificationTarget& target) ->
       }
       endpoint.TunNode.reset();
       endpoint.TransportNode.reset();
+      endpoint.FecSessionPtr.reset();
       endpoint.FecEncodeWorker.reset();
       endpoint.FecDecodeWorker.reset();
     }
@@ -260,6 +283,16 @@ auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_return err;
   }
 
+  if (_StatsLogger && _StatsLogger->GetState() == ServiceBase::State::kNone) {
+    if (_Transport) {
+      _StatsLogger->WatchMuxTransport(_Transport);
+    }
+    auto statsErr = co_await _Graph->AttachWorker(_StatsLogger);
+    if (statsErr) {
+      BOOST_LOG_TRIVIAL(warning) << "VpnServer: Failed to attach TunnelStatsLogger worker: " << statsErr.message();
+    }
+  }
+
   if (_Transport) {
     for (auto const& [psk, endpoint] : _Endpoints) {
       (void)psk;
@@ -280,6 +313,7 @@ auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
     (void)psk;
     endpoint->TunNode.reset();
     endpoint->TransportNode.reset();
+    endpoint->FecSessionPtr.reset();
     endpoint->FecEncodeWorker.reset();
     endpoint->FecDecodeWorker.reset();
     if (endpoint->TunChannel) {

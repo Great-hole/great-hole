@@ -14,6 +14,7 @@ foreach(suffix "" "-asan")
     ConnectionTracker.cpp
     MuxTransport.cpp
     RoutingModeTun.cpp
+    TunnelStatsLogger.cpp
     UdpPacketCodec.cpp
     VpnClient.cpp
     VpnRoutingNode.cpp

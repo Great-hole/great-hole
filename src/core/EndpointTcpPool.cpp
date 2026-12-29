@@ -1591,4 +1591,35 @@ auto TcpPool::Channel::GetStatsSnapshot() const noexcept -> TcpPoolStatsSnapshot
   return snap;
 }
 
+auto TcpPool::GetAggregateStatsSnapshot() const noexcept -> TcpPoolStatsSnapshot {
+  TcpPoolStatsSnapshot total{};
+  total.AuthFailures = _AuthFailures;
+  total.TarpitActivations = _TarpitActivations;
+  uint64_t minRtt = UINT64_MAX;
+  uint64_t maxRtt = 0;
+  for (const auto& channel : _Channels) {
+    if (!channel) {
+      continue;
+    }
+    const auto sub = channel->GetStatsSnapshot();
+    total.TxPackets += sub.TxPackets;
+    total.RxPackets += sub.RxPackets;
+    total.TxBytes += sub.TxBytes;
+    total.RxBytes += sub.RxBytes;
+    total.TxRecords += sub.TxRecords;
+    total.RxRecords += sub.RxRecords;
+    total.AqmDropsTcp += sub.AqmDropsTcp;
+    total.AqmDropsUdp += sub.AqmDropsUdp;
+    total.Reconnects += sub.Reconnects;
+    total.ReadyConns += sub.ReadyConns;
+    if (sub.MinRttUs > 0U) {
+      minRtt = std::min(minRtt, sub.MinRttUs);
+    }
+    maxRtt = std::max(maxRtt, sub.MaxRttUs);
+  }
+  total.MinRttUs = (minRtt == UINT64_MAX) ? 0U : minRtt;
+  total.MaxRttUs = maxRtt;
+  return total;
+}
+
 } // namespace gh

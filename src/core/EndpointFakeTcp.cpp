@@ -2176,4 +2176,39 @@ auto FakeTcp::Channel::GetStatsSnapshot() const noexcept -> FakeTcpStatsSnapshot
   return snap;
 }
 
+auto FakeTcp::GetAggregateStatsSnapshot() const noexcept -> FakeTcpStatsSnapshot {
+  FakeTcpStatsSnapshot total{};
+  total.AuthFailures = _AuthFailures;
+  total.TarpitActivations = _TarpitActivations;
+  uint64_t minRtt = UINT64_MAX;
+  uint64_t maxSrtt = 0;
+  double maxPacing = 0.0;
+  for (const auto& channel : _Channels) {
+    if (!channel) {
+      continue;
+    }
+    const auto sub = channel->GetStatsSnapshot();
+    total.TxPackets += sub.TxPackets;
+    total.RxPackets += sub.RxPackets;
+    total.TxBytes += sub.TxBytes;
+    total.RxBytes += sub.RxBytes;
+    total.OooDirectDeliveries += sub.OooDirectDeliveries;
+    total.HolePatchRetransmits += sub.HolePatchRetransmits;
+    total.RtoRetransmits += sub.RtoRetransmits;
+    total.SackAcksSent += sub.SackAcksSent;
+    total.AqmDrops += sub.AqmDrops;
+    total.Reconnects += sub.Reconnects;
+    total.ReadyConns += sub.ReadyConns;
+    if (sub.MinRttMs > 0U) {
+      minRtt = std::min(minRtt, sub.MinRttMs);
+    }
+    maxSrtt = std::max(maxSrtt, sub.SrttMs);
+    maxPacing = std::max(maxPacing, sub.CurPacingMbps);
+  }
+  total.MinRttMs = (minRtt == UINT64_MAX) ? 0U : minRtt;
+  total.SrttMs = maxSrtt;
+  total.CurPacingMbps = maxPacing;
+  return total;
+}
+
 } // namespace gh
