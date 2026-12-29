@@ -288,3 +288,63 @@ TEST(LuaPipelineGraphTest, ConnectFecSharesStatsWorkerAndSkipsWatchOnFailure) {
     u4:stop(); u3:stop(); u2:stop(); u1:stop()
   )lua");
 }
+
+
+TEST(LuaPipelineGraphTest, ConnectFecBatchModeWithAndWithoutAeadFilterAndWrappers) {
+  RunLuaTestScript(R"lua(
+    local g = hole.graph("generic-batch-fec-test")
+    g:start()
+
+    local stats = hole.stats_logger({ csv = false, interval_ms = 60000 })
+    local u1 = hole.udp(0)
+    local u2 = hole.udp(0)
+    local u3 = hole.udp(0)
+    local u4 = hole.udp(0)
+    u1:start(); u2:start(); u3:start(); u4:start()
+    local c1 = u1:create_channel("127.0.0.1", 19211)
+    local c2 = u2:create_channel("127.0.0.1", 19212)
+    local c3 = u3:create_channel("127.0.0.1", 19213)
+    local c4 = u4:create_channel("127.0.0.1", 19214)
+
+    -- Without filter: BatchAdapter(fec_enc) -> outer_node
+    local t1 = g:connect_fec(c1, c2, { overhead = 0.25 }, { stats = stats })
+    assert(g:has_worker(stats))
+
+    -- With AEAD filter: STILL full batch mode via BatchAdapter + BatchFilter!
+    local aead = hole.filter_chacha20_poly1305(string.rep("A", 32))
+    local t2 = g:connect_fec(c3, c4, { overhead = 0.25 }, { filter = aead, stats = stats })
+    assert(g:has_worker(stats))
+
+    t2.detach()
+    assert(g:has_worker(stats))
+    t1.detach()
+    assert(g:has_worker(stats))
+
+    -- Direct wrapper construction sanity check (unbatch -> filter_node -> collector -> adapter).
+    local ep1 = hole.endpoint_node(c1, "ep1")
+    local ep2 = hole.endpoint_node(c2, "ep2")
+    local ub = hole.unbatch("ub", ep2)
+    local bf = hole.batch_filter("bf", aead, ub, false)
+    local col = hole.batch_collector(bf, "col")
+    local fn = hole.filter_node("fn", aead, col, false)
+    local ad = hole.batch_adapter("ad", fn, col)
+    assert(ad:name() == "ad" and col:name() == "col" and bf:name() == "bf" and ub:name() == "ub")
+    g:attach_batch(ep1, ad)
+    g:detach(ep1)
+
+    -- Failed connect_fec on stopped graph must not pollute fresh_stats.
+    local stopped_g = hole.graph("stopped-generic-batch")
+    local fresh_stats = hole.stats_logger({ csv = false, interval_ms = 60000 })
+    local ok = pcall(function()
+      stopped_g:connect_fec(c1, c2, { overhead = 0.25 }, { filter = aead, stats = fresh_stats })
+    end)
+    assert(not ok)
+    assert(not stopped_g:has_worker(fresh_stats))
+    fresh_stats:sample_now()
+    local snap = fresh_stats:snapshot()
+    assert(snap.fwd_pkts == 0 and snap.bwd_pkts == 0)
+
+    g:stop()
+    u4:stop(); u3:stop(); u2:stop(); u1:stop()
+  )lua");
+}

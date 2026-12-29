@@ -115,6 +115,10 @@ class GraphWorkerNode;
 class FecSession;
 class FecEncodeNode;
 class FecDecodeNode;
+class BatchCollectorSink;
+class BatchAdapterNode;
+class BatchFilterNode;
+class UnbatchNode;
 class EndpointNode;
 template <typename Msg> class FanInNode;
 template <typename Msg> class FanOutNode;
@@ -138,6 +142,10 @@ using LuaFanOutNode = LuaSafeUserData<"Hole.fan-out", std::shared_ptr<FanOutNode
 using LuaFecSession = LuaSafeUserData<"Hole.fec-session", std::shared_ptr<FecSession>>;
 using LuaFecEncodeNode = LuaSafeUserData<"Hole.fec-encode-node", std::shared_ptr<FecEncodeNode>>;
 using LuaFecDecodeNode = LuaSafeUserData<"Hole.fec-decode-node", std::shared_ptr<FecDecodeNode>>;
+using LuaBatchCollectorSink = LuaSafeUserData<"Hole.batch-collector", std::shared_ptr<BatchCollectorSink>>;
+using LuaBatchAdapterNode = LuaSafeUserData<"Hole.batch-adapter", std::shared_ptr<BatchAdapterNode>>;
+using LuaBatchFilterNode = LuaSafeUserData<"Hole.batch-filter", std::shared_ptr<BatchFilterNode>>;
+using LuaUnbatchNode = LuaSafeUserData<"Hole.unbatch", std::shared_ptr<UnbatchNode>>;
 using LuaEndpoint = LuaSafeUserData<"Hole.endpoint", std::shared_ptr<Endpoint>>;
 using LuaTun = LuaSafeUserData<"Hole.tun", std::shared_ptr<Tun>>;
 using LuaFilter = LuaSafeUserData<"Hole.filter", std::shared_ptr<Filter>>;
@@ -208,6 +216,7 @@ inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {
 
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint>;
 auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<Packet>>;
+auto CheckLuaPipelineBatchNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<std::span<Packet>>>;
 auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode>;
 auto ParseLuaFecConfig(lua_State* L, int index) -> FecConfig;
 void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot);

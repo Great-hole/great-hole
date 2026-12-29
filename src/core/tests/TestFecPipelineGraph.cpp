@@ -23,6 +23,7 @@
 #include "FecConfig.hpp"
 #include "FecNodes.hpp"
 #include "Filter.hpp"
+#include "FilterChaCha20Poly1305.hpp"
 #include "FilterXor.hpp"
 #include "GetCurrentOmniFiber.hpp"
 #include "LossSimulator.hpp"
@@ -30,6 +31,7 @@
 #include "OmniYield.hpp"
 #include "Packet.hpp"
 #include "Pipe.hpp"
+#include "PipelineBatchNodes.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "Select.hpp"
@@ -599,6 +601,145 @@ TEST(FecPipelineGraphTest, BoundedUpstreamAvailableHeadroomDoesNotRejectFecGraph
 
     EXPECT_FALSE(co_await graph->Stop());
     EXPECT_FALSE(co_await srcEp->Stop());
+    passed = true;
+    co_return;
+  });
+
+  ioCtx.restart();
+  ioCtx.run();
+  EXPECT_TRUE(passed);
+}
+
+
+TEST(FecPipelineGraphTest, BatchAdapterWrapsSinglePacketFecNodesForRecoveryHeadroomAndChunking) {
+  class BoundedBatchSink final : public PipelineNodeBase, public PipelineSink<std::span<Packet>> {
+  public:
+    BoundedBatchSink(std::size_t maxBatch, std::size_t reqHeadroom)
+        : _MaxBatch(maxBatch), _ReqHeadroom(reqHeadroom) {}
+    [[nodiscard]] auto GetName() const -> std::string override { return "bounded_fec_sink"; }
+    [[nodiscard]] auto GetRequiredInputConstraint(std::type_index inputType) const
+        -> std::optional<ConstraintBox> override {
+      if (inputType != std::type_index(typeid(std::span<Packet>))) {
+        return std::nullopt;
+      }
+      return ConstraintBox::Make<std::span<Packet>>(
+          PacketBatchConstraint{.PerPacket = PacketConstraint{.RequiredHeadroom = _ReqHeadroom},
+                                .MaxBatchSize = _MaxBatch});
+    }
+    auto Push(std::span<Packet>& batch, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+      BatchSizes.push_back(batch.size());
+      for (const auto& pkt : batch) {
+        EXPECT_GE(pkt.FrontSpace(), _ReqHeadroom);
+        auto d = pkt.Data();
+        Frames.emplace_back(d.begin(), d.end());
+      }
+      co_return ErrorCode{};
+    }
+    std::vector<std::size_t> BatchSizes;
+    std::vector<Bytes> Frames;
+
+  private:
+    std::size_t _MaxBatch;
+    std::size_t _ReqHeadroom;
+  };
+
+  boost::asio::io_context ioCtx;
+  Omni::Fiber::AsioExecutor executor(ioCtx.get_executor());
+  Omni::Fiber::Manager manager(executor);
+  bool passed = false;
+
+  manager.SpawnRoot("fec_generic_batch_test", [&]() -> Omni::Fiber::Coroutine<void> {
+    FecConfig cfg{};
+    cfg.SymbolSize = 600;
+    cfg.MaxBatch = 4;
+    cfg.Overhead = 0.50F;
+    cfg.MaxOverhead = 0.50F;
+    cfg.TimeoutMs = 5;
+    cfg.ReorderHoldMs = 0;
+    cfg.PingIntervalMs = 0;
+    cfg.FeedbackTimeoutMs = 0;
+
+    std::array<uint8_t, 32> aeadKey{};
+    aeadKey.fill(0x5AU);
+    auto aeadEnc = std::make_shared<FilterChaCha20Poly1305>(aeadKey);
+    auto aeadDec = std::make_shared<FilterChaCha20Poly1305>(aeadKey);
+
+    auto encSession = std::make_shared<FecSession>(cfg);
+    auto decSession = std::make_shared<FecSession>(cfg);
+    auto wireSink = std::make_shared<BoundedBatchSink>(2U, 6U);
+    auto encBatchFilter = std::make_shared<BatchFilterNode>("enc_aead", aeadEnc, wireSink, false);
+    auto encCollector = std::make_shared<BatchCollectorSink>("enc_collect", encBatchFilter);
+    auto fecEnc = std::make_shared<FecEncodeNode>("fec_enc", encSession, ioCtx.get_executor(), encCollector);
+    auto encAdapter = std::make_shared<BatchAdapterNode>("enc_adapter", fecEnc, encCollector);
+
+    auto appSink = std::make_shared<BoundedBatchSink>(0U, 0U);
+    auto decCollector = std::make_shared<BatchCollectorSink>("dec_collect", appSink);
+    auto fecDec = std::make_shared<FecDecodeNode>("fec_dec", decSession, ioCtx.get_executor(), decCollector);
+    auto decAdapter = std::make_shared<BatchAdapterNode>("dec_adapter", fecDec, decCollector);
+    auto decBatchFilter = std::make_shared<BatchFilterNode>("dec_aead", aeadDec, decAdapter, true);
+
+    auto innerEp = std::make_shared<MockAppEndpoint>("inner_ep");
+    auto outerEp = std::make_shared<MockAppEndpoint>("outer_ep");
+    EXPECT_FALSE(co_await innerEp->Start());
+    EXPECT_FALSE(co_await outerEp->Start());
+    auto innerNode = std::make_shared<EndpointNode>(innerEp, "inner_node", 0U);
+    auto outerNode = std::make_shared<EndpointNode>(outerEp, "outer_node", 0U);
+
+    auto graph = std::make_shared<PipelineGraph>("fec_generic_batch_graph");
+    EXPECT_FALSE(co_await graph->Start());
+    EXPECT_FALSE(co_await graph->AttachWorker(fecEnc));
+    EXPECT_FALSE(co_await graph->AttachWorker(fecDec));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(
+        innerNode, std::static_pointer_cast<PipelineSink<std::span<Packet>>>(encAdapter)));
+    EXPECT_FALSE(co_await graph->AttachEndpoint(
+        outerNode, std::static_pointer_cast<PipelineSink<std::span<Packet>>>(decBatchFilter)));
+
+    // Headroom propagates cleanly: 6 (wireSink) + 12 (AEAD nonce) = 18 on fecEnc, 0 on innerNode!
+    EXPECT_EQ(innerNode->GetReadHeadroom(), 0U);
+    EXPECT_EQ(fecEnc->GetOutHeadroom(), 18U);
+    EXPECT_EQ(encCollector->GetMaxOutBatchSize(), 2U);
+
+    Cancel cancel;
+    std::vector<Bytes> expected;
+    std::vector<Packet> inBatch;
+    for (uint32_t i = 0; i < 4; ++i) {
+      expected.push_back(MakePayload(400, 900U + i));
+      inBatch.push_back(MakePacket(expected.back()));
+    }
+    std::span<Packet> inSpan{inBatch};
+    EXPECT_FALSE(co_await encAdapter->Push(inSpan, cancel));
+
+    // Wait for fecEnc RunWorker to emit RS repair shard(s) out-of-band through encCollector -> encBatchFilter -> wireSink.
+    boost::asio::steady_timer waitTimer(ioCtx);
+    for (int step = 0; step < 40 && wireSink->Frames.size() <= 4U; ++step) {
+      waitTimer.expires_after(std::chrono::milliseconds(5));
+      (void)co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+    EXPECT_GT(wireSink->Frames.size(), 4U);
+    for (std::size_t sz : wireSink->BatchSizes) {
+      EXPECT_LE(sz, 2U);
+    }
+
+    // Drop wire frame #1 and decrypt + RS-recover all 4 payloads through BatchFilter(rev) -> BatchAdapter(FecDec).
+    std::vector<Packet> rxBatch;
+    for (std::size_t i = 0; i < wireSink->Frames.size(); ++i) {
+      if (i == 1U) {
+        continue;
+      }
+      rxBatch.push_back(MakePacket(wireSink->Frames[i]));
+    }
+    std::span<Packet> rxSpan{rxBatch};
+    EXPECT_FALSE(co_await decBatchFilter->Push(rxSpan, cancel));
+
+    EXPECT_EQ(appSink->Frames.size(), 4U);
+    EXPECT_EQ(decSession->Snapshot().RecoverRestoredPackets, 1U);
+    for (const auto& exp : expected) {
+      EXPECT_NE(std::ranges::find(appSink->Frames, exp), appSink->Frames.end());
+    }
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await innerEp->Stop());
+    EXPECT_FALSE(co_await outerEp->Stop());
     passed = true;
     co_return;
   });

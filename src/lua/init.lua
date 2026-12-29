@@ -79,25 +79,47 @@ if graph_methods then
     local inner_node = ensure_endpoint_node(inner, opts.name_inner)
     local outer_node = ensure_endpoint_node(outer, opts.name_outer)
 
-    local enc_target = hole.chain(opts.filter, outer_node, {
-      name = opts.filter_name_out or (inner_node:name() .. "->fec-out-filter"),
-      reverse = false,
-    })
+    local enc_out = outer_node
+    if opts.filter ~= nil then
+      enc_out = hole.batch_filter(
+        opts.filter_name_out or (inner_node:name() .. "->fec-out-filter"),
+        opts.filter,
+        outer_node,
+        false
+      )
+    end
+    local enc_collector = hole.batch_collector(enc_out, inner_node:name() .. "->fec-enc-collect")
     local fec_enc = hole.fec_encode_node(
       opts.encode_name or (inner_node:name() .. "->fec-enc"),
       session,
-      enc_target
+      enc_collector
+    )
+    local enc_adapter = hole.batch_adapter(
+      inner_node:name() .. "->fec-enc-batch",
+      fec_enc,
+      enc_collector
     )
 
+    local dec_collector = hole.batch_collector(inner_node, outer_node:name() .. "->fec-dec-collect")
     local fec_dec = hole.fec_decode_node(
       opts.decode_name or (outer_node:name() .. "->fec-dec"),
       session,
-      inner_node
+      dec_collector
     )
-    local dec_entry = hole.chain(opts.filter, fec_dec, {
-      name = opts.filter_name_in or (outer_node:name() .. "->fec-in-filter"),
-      reverse = true,
-    })
+    local dec_adapter = hole.batch_adapter(
+      outer_node:name() .. "->fec-dec-batch",
+      fec_dec,
+      dec_collector
+    )
+    local dec_entry = dec_adapter
+    if opts.filter ~= nil then
+      dec_entry = hole.batch_filter(
+        opts.filter_name_in or (outer_node:name() .. "->fec-in-filter"),
+        opts.filter,
+        dec_adapter,
+        true
+      )
+    end
 
     local attached_workers = {}
     local attached_eps = {}
@@ -122,9 +144,9 @@ if graph_methods then
         self:attach_worker(stats_worker)
         attached_workers[#attached_workers + 1] = stats_worker
       end
-      self:attach(inner_node, fec_enc)
+      self:attach_batch(inner_node, enc_adapter)
       attached_eps[#attached_eps + 1] = inner_node
-      self:attach(outer_node, dec_entry)
+      self:attach_batch(outer_node, dec_entry)
       attached_eps[#attached_eps + 1] = outer_node
     end)
     if not ok then

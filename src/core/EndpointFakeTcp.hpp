@@ -206,7 +206,11 @@ public:
   void SetReadHeadroom(std::size_t headroom) override { _ReadHeadroom.store(headroom, std::memory_order_relaxed); }
   [[nodiscard]] auto GetReadHeadroom() const noexcept -> std::size_t { return _ReadHeadroom.load(std::memory_order_relaxed); }
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   [[nodiscard]] auto GetStatsSnapshot() const noexcept -> FakeTcpStatsSnapshot;
 
@@ -220,7 +224,7 @@ private:
   auto ClientSlotResolveAndConnect(std::size_t slotIdx) -> Omni::Fiber::Coroutine<void>;
   void AttachServerConn(const std::shared_ptr<ConnState>& conn);
 
-  auto EnqueueAppPacket(std::span<const uint8_t> payload) -> bool;
+  auto EnqueueAppPacket(std::span<const uint8_t> payload, bool drainImmediately = true) -> bool;
   void DrainChannelTx(uint64_t nowMs);
   auto TryTransmitOne(std::span<const uint8_t> pkt, std::span<ConnState*> ready, uint64_t nowMs, bool& blockedByTokens,
                       double& deficitOut) -> bool;

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -13,6 +14,7 @@
 #include "ErrorCode.hpp"
 #include "FecNodes.hpp"
 #include "Filter.hpp"
+#include "PipelineBatchNodes.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "PipelineRoutingNodes.hpp"
@@ -58,10 +60,29 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSi
   if (auto* fecDec = LuaFecDecodeNode::TryGet(L, index)) {
     return *fecDec;
   }
+  if (auto* collector = LuaBatchCollectorSink::TryGet(L, index)) {
+    return *collector;
+  }
   if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
     return (*epNode)->GetOutputSink();
   }
   throw std::runtime_error("expected Packet pipeline node or endpoint node");
+}
+
+auto CheckLuaPipelineBatchNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<std::span<Packet>>> {
+  if (auto* adapter = LuaBatchAdapterNode::TryGet(L, index)) {
+    return *adapter;
+  }
+  if (auto* bfilter = LuaBatchFilterNode::TryGet(L, index)) {
+    return *bfilter;
+  }
+  if (auto* unbatch = LuaUnbatchNode::TryGet(L, index)) {
+    return *unbatch;
+  }
+  if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
+    return (*epNode)->GetBatchOutputSink();
+  }
+  throw std::runtime_error("expected batch pipeline node or endpoint node");
 }
 
 auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode> {
@@ -135,6 +156,26 @@ void GraphAttach(lua_State* L) {
     ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
     if (err) {
       co_return std::unexpected("graph attach error: " + err.message());
+    }
+    co_return 0;
+  });
+}
+
+void GraphAttachBatch(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto& epNode = *LuaEndpointNode::Get(L, 2);
+  std::shared_ptr<PipelineSink<std::span<Packet>>> target;
+  if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+    target = CheckLuaPipelineBatchNode(L, 3);
+  }
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.ScheduleResult([graph, epNode, target = std::move(target)](
+                               this auto self, lua_State* /*L*/,
+                               int /*nres*/) -> Omni::Fiber::Coroutine<std::expected<int, std::string>> {
+    ErrorCode err = co_await graph->AttachEndpoint(epNode, target);
+    if (err) {
+      co_return std::unexpected("graph attach_batch error: " + err.message());
     }
     co_return 0;
   });
@@ -228,6 +269,7 @@ const auto kGraphMethods = std::to_array<const struct luaL_Reg>({
     {.name = "start", .func = SafeYield<GraphStart>},
     {.name = "stop", .func = SafeYield<GraphStop>},
     {.name = "attach", .func = SafeYield<GraphAttach>},
+    {.name = "attach_batch", .func = SafeYield<GraphAttachBatch>},
     {.name = "detach", .func = SafeYield<GraphDetach>},
     {.name = "attach_worker", .func = SafeYield<GraphAttachWorker>},
     {.name = "detach_worker", .func = SafeYield<GraphDetachWorker>},
@@ -424,6 +466,108 @@ const auto kFanOutNodeMetatable = std::to_array<const struct luaL_Reg>({
     {.name = nullptr, .func = nullptr},
 });
 
+// --- Batch Wrappers ---
+
+auto BatchCollectorNew(lua_State* L) -> int {
+  auto downstream = CheckLuaPipelineBatchNode(L, 1);
+  std::string name = "batch-collector";
+  if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+    name = SafeCheckString(L, 2);
+  }
+  LuaBatchCollectorSink::MakeShared(L, std::move(name), std::move(downstream));
+  luaL_getmetatable(L, LuaBatchCollectorSink::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto BatchCollectorName(lua_State* L) -> int {
+  auto& node = *LuaBatchCollectorSink::Get(L, 1);
+  auto name = node->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kBatchCollectorMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaBatchCollectorSink::Gc>},
+    {.name = "name", .func = SafeCall<BatchCollectorName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+auto BatchAdapterNew(lua_State* L) -> int {
+  std::string name = SafeCheckString(L, 1);
+  auto inner = CheckLuaPipelineNode(L, 2);
+  auto& collector = *LuaBatchCollectorSink::Get(L, 3);
+  LuaBatchAdapterNode::MakeShared(L, std::move(name), std::move(inner), collector);
+  luaL_getmetatable(L, LuaBatchAdapterNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto BatchAdapterName(lua_State* L) -> int {
+  auto& node = *LuaBatchAdapterNode::Get(L, 1);
+  auto name = node->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kBatchAdapterMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaBatchAdapterNode::Gc>},
+    {.name = "name", .func = SafeCall<BatchAdapterName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+auto BatchFilterNew(lua_State* L) -> int {
+  std::string name = SafeCheckString(L, 1);
+  std::shared_ptr<Filter> filter;
+  if (!lua_isnil(L, 2)) {
+    filter = *LuaFilter::Get(L, 2);
+  }
+  auto next = CheckLuaPipelineBatchNode(L, 3);
+  bool reverse = false;
+  if (lua_gettop(L) >= 4 && !lua_isnil(L, 4)) {
+    reverse = (lua_toboolean(L, 4) != 0);
+  }
+  LuaBatchFilterNode::MakeShared(L, std::move(name), std::move(filter), std::move(next), reverse);
+  luaL_getmetatable(L, LuaBatchFilterNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto BatchFilterName(lua_State* L) -> int {
+  auto& node = *LuaBatchFilterNode::Get(L, 1);
+  auto name = node->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kBatchFilterMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaBatchFilterNode::Gc>},
+    {.name = "name", .func = SafeCall<BatchFilterName>},
+    {.name = nullptr, .func = nullptr},
+});
+
+auto UnbatchNew(lua_State* L) -> int {
+  std::string name = SafeCheckString(L, 1);
+  auto next = CheckLuaPipelineNode(L, 2);
+  LuaUnbatchNode::MakeShared(L, std::move(name), std::move(next));
+  luaL_getmetatable(L, LuaUnbatchNode::GetTypeTag());
+  lua_setmetatable(L, -2);
+  return 1;
+}
+
+auto UnbatchName(lua_State* L) -> int {
+  auto& node = *LuaUnbatchNode::Get(L, 1);
+  auto name = node->GetName();
+  lua_pushlstring(L, name.data(), name.size());
+  return 1;
+}
+
+const auto kUnbatchMetatable = std::to_array<const struct luaL_Reg>({
+    {.name = "__gc", .func = SafeCall<LuaUnbatchNode::Gc>},
+    {.name = "name", .func = SafeCall<UnbatchName>},
+    {.name = nullptr, .func = nullptr},
+});
+
 } // namespace
 
 void RegisterPipelineGraph(lua_State* L, LuaInterface& interface) {
@@ -445,6 +589,18 @@ void RegisterPipelineGraph(lua_State* L, LuaInterface& interface) {
 
   lua_pushcfunction(L, SafeCall<FanOutNodeNew>);
   lua_setfield(L, -2, "fan_out");
+
+  lua_pushcfunction(L, SafeCall<BatchCollectorNew>);
+  lua_setfield(L, -2, "batch_collector");
+
+  lua_pushcfunction(L, SafeCall<BatchAdapterNew>);
+  lua_setfield(L, -2, "batch_adapter");
+
+  lua_pushcfunction(L, SafeCall<BatchFilterNew>);
+  lua_setfield(L, -2, "batch_filter");
+
+  lua_pushcfunction(L, SafeCall<UnbatchNew>);
+  lua_setfield(L, -2, "unbatch");
 
   // PipelineGraph metatable with separate __index methods table exposed to init.lua
   luaL_newmetatable(L, LuaPipelineGraph::GetTypeTag());
@@ -487,6 +643,30 @@ void RegisterPipelineGraph(lua_State* L, LuaInterface& interface) {
   lua_pushvalue(L, -1);
   lua_setfield(L, -2, "__index");
   luaL_setfuncs(L, kFanOutNodeMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  luaL_newmetatable(L, LuaBatchCollectorSink::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kBatchCollectorMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  luaL_newmetatable(L, LuaBatchAdapterNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kBatchAdapterMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  luaL_newmetatable(L, LuaBatchFilterNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kBatchFilterMetatable.data(), 0);
+  lua_pop(L, 1);
+
+  luaL_newmetatable(L, LuaUnbatchNode::GetTypeTag());
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  luaL_setfuncs(L, kUnbatchMetatable.data(), 0);
   lua_pop(L, 1);
 }
 

@@ -55,6 +55,7 @@ Control-plane owner for worker fibers and DAG routing.
 - `graph:start()` — Starts the graph control plane. Must be called before `attach` / `replace_endpoint`.
 - `graph:stop()` — Stops all attached endpoint workers and clears read targets.
 - `graph:attach(ep_node, target_node)` — Attaches an `EndpointNode` reader worker forwarding packets into `target_node` (any `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode` (auto-resolved to its output sink), or `nil`).
+- `graph:attach_batch(ep_node, batch_target)` — Attaches an `EndpointNode` in typed `std::span<Packet>` batch mode forwarding into a `BatchAdapterNode`, `BatchFilterNode`, `UnbatchNode`, or `EndpointNode`.
 - `graph:detach(ep_node)` — Detaches and joins the `EndpointNode` worker.
 - `graph:attach_worker(worker)` — Attaches a `GraphWorkerNode` (such as `FecEncodeNode` or `FecDecodeNode`) to the graph.
 - `graph:detach_worker(worker)` — Detaches and joins a `GraphWorkerNode`.
@@ -74,6 +75,12 @@ Single-caller adapter around an `Endpoint` (no internal mutex or queue).
 #### `hole.filter_node(name, filter, next_node [, reverse])` -> `PipelineNode`
 Applies a single `Filter` inline (`Pipe` when `reverse` is `false`/omitted, `PipeReverse` when `reverse` is `true`) before forwarding to `next_node` (`PipelineSink<Packet>` or `EndpointNode`).
 - `node:name()` -> `string`
+
+#### Generic Batch Wrappers (`PipelineBatchNodes.hpp`)
+- `hole.batch_collector(downstream_batch [, name])` -> `BatchCollectorSink` — Collects single-packet outputs inside a `BatchAdapterNode` batch loop and forwards out-of-band async worker pushes directly.
+- `hole.batch_adapter(name, inner_entry, collector)` -> `BatchAdapterNode` — Wraps any single-packet node or subgraph (`inner_entry -> ... -> collector`) into a `std::span<Packet>` batch node with constraint translation and `MaxBatchSize` chunking.
+- `hole.batch_filter(name, filter, next_batch [, reverse])` -> `BatchFilterNode` — Zero-extra-coroutine-frame batch filter supporting `reverse` (`PipeReverse`) and headroom constraint propagation.
+- `hole.unbatch(name, next_single)` -> `UnbatchNode` — Bridges `std::span<Packet>` back to any single-packet `PipelineSink<Packet>`.
 
 #### `hole.fan_in(name [, output_node])` -> `FanInNode`
 Direct-mode `N -> 1` serializer. Required whenever multiple upstream fibers write to the same `EndpointNode`.
@@ -104,7 +111,7 @@ Creates a bidirectional link between two endpoints (or existing `EndpointNode`s)
 - `opts`: `{ filter = Filter, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
 
 #### `graph:connect_fec(inner, outer, session_or_opts [, opts])` -> `{ inner, outer, encode, decode, session, stats = fn, detach = fn }`
-Wires a bidirectional FEC-protected link (`inner -> fec_encode -> [filter] -> outer` and `outer -> [filter reverse] -> fec_decode -> inner`) and attaches all endpoint and FEC timer workers atomically with rollback on error.
+Wires a bidirectional FEC-protected link (`inner -> BatchAdapter(fec_encode) -> [BatchFilter(filter, false)] -> outer` and `outer -> [BatchFilter(filter, true)] -> BatchAdapter(fec_decode) -> inner`), staying in full typed `std::span<Packet>` batch mode both with and without `opts.filter`.
 - `opts`: `{ filter = Filter, stats = TunnelStatsLogger, attach_stats = boolean, name_inner = string, name_outer = string, encode_name = string, decode_name = string, filter_name_out = string, filter_name_in = string }`
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`

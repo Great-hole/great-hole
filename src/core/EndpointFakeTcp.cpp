@@ -176,6 +176,7 @@ struct FakeTcp::ConnState : public std::enable_shared_from_this<ConnState> {
   std::size_t SackCursor = 0;
 
   bool AckImmediate = false;
+  bool PendingAckIncludeSacks = false;
   uint32_t RxSegsSinceAck = 0;
   uint64_t AckDeadlineMs = UINT64_MAX;
 
@@ -432,6 +433,7 @@ void FakeTcp::ReleaseWirePacket(Packet&& pkt) noexcept {
 void FakeTcp::QueueOrSendPureAck(ConnState& conn, bool includeSacks) {
   if (_DeferPureAck) {
     conn.AckImmediate = true;
+    conn.PendingAckIncludeSacks = conn.PendingAckIncludeSacks || includeSacks;
     if (std::ranges::find(_PendingAckConns, &conn) == _PendingAckConns.end()) {
       _PendingAckConns.push_back(&conn);
     }
@@ -446,7 +448,11 @@ void FakeTcp::FlushDeferredPureAcks() {
   }
   for (ConnState* conn : _PendingAckConns) {
     if (conn != nullptr && conn->Phase == TcpPhase::kEstablished && conn->AckImmediate) {
-      SendTcpSegment(*conn, FakeTcpWire::kTcpAck, conn->SndNxt, {}, true);
+      const bool includeSacks = conn->PendingAckIncludeSacks;
+      conn->PendingAckIncludeSacks = false;
+      SendTcpSegment(*conn, FakeTcpWire::kTcpAck, conn->SndNxt, {}, includeSacks);
+    } else if (conn != nullptr) {
+      conn->PendingAckIncludeSacks = false;
     }
   }
   _PendingAckConns.clear();
@@ -492,9 +498,33 @@ auto FakeTcp::CarrierReadLoop() -> Omni::Fiber::Coroutine<void> {
   };
   const ActiveCarrierGuard guard(*carrier);
 
+  constexpr std::size_t kCarrierReadBatchSize = 32;
+  std::vector<Packet> batch(kCarrierReadBatchSize);
+  std::size_t touchedSlots = 0;
+
   while (!_Service.value()._Stop.IsTriggered()) {
-    Packet pkt;
-    const ErrorCode readErr = co_await carrier->Read(pkt, _Service.value()._Stop);
+    for (std::size_t idx = 0; idx < touchedSlots; ++idx) {
+      if (batch[idx]._Data.size() < Packet::kCapacity) {
+        batch[idx] = Packet{};
+      } else {
+        batch[idx]._Offset = 0;
+        batch[idx]._Length = Packet::kCapacity;
+        batch[idx].SetMark(nullptr);
+      }
+    }
+    std::size_t packetsRead = 0;
+    const ErrorCode readErr = co_await carrier->ReadBatch(batch, packetsRead, _Service.value()._Stop);
+    touchedSlots = (packetsRead > 0U) ? packetsRead : 1U;
+
+    if (packetsRead > 0U) {
+      _DeferPureAck = (packetsRead > 1U);
+      for (std::size_t idx = 0; idx < packetsRead; ++idx) {
+        HandleIncomingWirePacket(batch[idx].Data());
+      }
+      _DeferPureAck = false;
+      FlushDeferredPureAcks();
+    }
+
     if (readErr) {
       if (readErr == Error(AppErrorCategory::kEndOfStream) || readErr == ErrorCode(boost::asio::error::make_error_code(boost::asio::error::eof)) ||
           _Service.value()._Stop.IsTriggered()) {
@@ -505,7 +535,6 @@ auto FakeTcp::CarrierReadLoop() -> Omni::Fiber::Coroutine<void> {
       (void)co_await retryTimer.async_wait(_Service.value()._Stop.AsioSlot()());
       continue;
     }
-    HandleIncomingWirePacket(pkt.Data());
   }
 }
 
@@ -600,6 +629,7 @@ void FakeTcp::SendTcpSegment(ConnState& conn, uint8_t flags, uint32_t seq, std::
     conn.LastTxMs = nowMs;
     if ((flags & kTcpAck) != 0U) {
       conn.AckImmediate = false;
+      conn.PendingAckIncludeSacks = false;
       conn.RxSegsSinceAck = 0;
       conn.AckDeadlineMs = UINT64_MAX;
     }
@@ -2029,7 +2059,7 @@ void FakeTcp::Channel::OnConnTick(uint64_t nowMs) {
   DrainChannelTx(nowMs);
 }
 
-auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> bool {
+auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload, bool drainImmediately) -> bool {
   if (payload.empty()) {
     return true;
   }
@@ -2044,7 +2074,7 @@ auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> boo
   const auto flow = ClassifyTunnelPacket(payload);
   const std::size_t qCap = (flow.IsValidIp && flow.L4Proto == 17U) ? kMaxUdpTxQueuePkts : kMaxAppTxQueuePkts;
 
-  if (_AppTxQueue.empty() && !HasPendingRetx()) {
+  if (drainImmediately && _AppTxQueue.empty() && !HasPendingRetx()) {
     RefillTokens(TcpPoolProto::MonoNanos());
     std::array<ConnState*, 16> ready{};
     const std::size_t readyCnt = GatherReadyConns(ready);
@@ -2066,13 +2096,18 @@ auto FakeTcp::Channel::EnqueueAppPacket(std::span<const uint8_t> payload) -> boo
   }
 
   if (_AppTxQueue.size() >= qCap) {
-    ++_AqmDrops;
-    return true;
+    DrainChannelTx(TcpPoolProto::MonoMillis());
+    if (_AppTxQueue.size() >= qCap) {
+      ++_AqmDrops;
+      return true;
+    }
   }
   Packet queued = AcquirePacket(payload.size());
   std::memcpy(queued.Data().data(), payload.data(), payload.size());
   _AppTxQueue.push_back(std::move(queued));
-  DrainChannelTx(TcpPoolProto::MonoMillis());
+  if (drainImmediately) {
+    DrainChannelTx(TcpPoolProto::MonoMillis());
+  }
   return true;
 }
 
@@ -2080,7 +2115,21 @@ auto FakeTcp::Channel::Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Cor
   if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
     co_return Error(AppErrorCategory::kOperationAborted);
   }
-  EnqueueAppPacket(packet.Data());
+  EnqueueAppPacket(packet.Data(), true);
+  co_return ErrorCode{};
+}
+
+auto FakeTcp::Channel::WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  packetsWritten = 0;
+  if (cancel.IsTriggered() || !_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+    co_return Error(AppErrorCategory::kOperationAborted);
+  }
+  for (auto& packet : packets) {
+    EnqueueAppPacket(packet.Data(), false);
+    ++packetsWritten;
+  }
+  DrainChannelTx(TcpPoolProto::MonoMillis());
   co_return ErrorCode{};
 }
 
@@ -2159,6 +2208,52 @@ auto FakeTcp::Channel::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coro
   } else {
     ReleasePacket(std::move(packet));
     packet = std::move(src);
+  }
+  co_return ErrorCode{};
+}
+
+auto FakeTcp::Channel::ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  packetsRead = 0;
+  if (packets.empty()) {
+    co_return ErrorCode{};
+  }
+  while (_RxQueue.empty()) {
+    if (cancel.IsTriggered()) {
+      co_return Error(AppErrorCategory::kOperationAborted);
+    }
+    if (!_Service.has_value() || _Service.value()._Stop.IsTriggered()) {
+      co_return Error(AppErrorCategory::kEndOfStream);
+    }
+    auto waiter = std::make_shared<Omni::Fiber::Event<void>>();
+    _RxWaiter = waiter;
+    (void)co_await Omni::Fiber::Select(
+        Omni::Fiber::SelectPair(cancel.GetFiberCancelEvent(), []() -> void {}),
+        Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(), []() -> void {}),
+        Omni::Fiber::SelectPair(*waiter, []() -> void {}));
+    if (_RxWaiter == waiter) {
+      _RxWaiter.reset();
+    }
+  }
+  const std::size_t bumpedHeadroom = _ReadHeadroom.load(std::memory_order_relaxed);
+  while (packetsRead < packets.size() && !_RxQueue.empty()) {
+    const std::size_t need = std::max(packets[packetsRead]._Offset, bumpedHeadroom);
+    Packet src = std::move(_RxQueue.front());
+    _RxQueue.pop_front();
+    if (src.FrontSpace() < need) {
+      Packet padded = AcquirePacket(src.DataSize(), need);
+      std::ranges::copy(src.Data(), padded.Data().begin());
+      if (src.HasMark()) {
+        padded.SetMark(src._Mark);
+      }
+      ReleasePacket(std::move(src));
+      ReleasePacket(std::move(packets[packetsRead]));
+      packets[packetsRead] = std::move(padded);
+    } else {
+      ReleasePacket(std::move(packets[packetsRead]));
+      packets[packetsRead] = std::move(src);
+    }
+    ++packetsRead;
   }
   co_return ErrorCode{};
 }

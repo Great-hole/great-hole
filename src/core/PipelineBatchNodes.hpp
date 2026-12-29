@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <expected>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
