@@ -27,6 +27,7 @@ foreach(suffix "" "-asan")
     LuaInterface.cpp
     LuaLib.cpp
     LuaLibEndpoint.cpp
+    LuaLibFec.cpp
     LuaLibFilter.cpp
     LuaLibPipelineGraph.cpp
     LuaLibUdp.cpp
