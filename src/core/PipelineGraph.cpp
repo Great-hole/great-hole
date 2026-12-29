@@ -39,6 +39,7 @@ auto PipelineGraph::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   for (const auto& entry : _Workers) {
     if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
       epNode->SetReadTarget(nullptr);
+      epNode->SetBatchReadTarget(nullptr);
     }
   }
   _Workers.clear();
@@ -118,10 +119,39 @@ auto PipelineGraph::AttachEndpoint(std::shared_ptr<EndpointNode> epNode,
     co_return std::make_error_code(std::errc::invalid_argument);
   }
   auto prevTarget = epNode->GetReadTarget();
+  auto prevBatch = epNode->GetBatchReadTarget();
   epNode->SetReadTarget(std::move(readTarget));
 
   if (auto errConstraint = ResolveConstraintsFor(*epNode); errConstraint) {
     epNode->SetReadTarget(std::move(prevTarget));
+    if (prevBatch) {
+      epNode->SetBatchReadTarget(std::move(prevBatch));
+    }
+    co_return errConstraint;
+  }
+
+  auto errAttach = co_await AttachWorker(std::move(epNode));
+  if (errAttach) {
+    co_return errAttach;
+  }
+  co_return ErrorCode{};
+}
+
+auto PipelineGraph::AttachEndpoint(std::shared_ptr<EndpointNode> epNode,
+                                   std::shared_ptr<PipelineSink<std::span<Packet>>> batchReadTarget)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  if (!epNode) {
+    co_return std::make_error_code(std::errc::invalid_argument);
+  }
+  auto prevTarget = epNode->GetReadTarget();
+  auto prevBatch = epNode->GetBatchReadTarget();
+  epNode->SetBatchReadTarget(std::move(batchReadTarget));
+
+  if (auto errConstraint = ResolveConstraintsFor(*epNode); errConstraint) {
+    epNode->SetBatchReadTarget(std::move(prevBatch));
+    if (prevTarget) {
+      epNode->SetReadTarget(std::move(prevTarget));
+    }
     co_return errConstraint;
   }
 
@@ -210,8 +240,12 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
     if (!seenRoots.insert(&epNode).second) {
       return;
     }
-    auto readTarget = epNode.GetReadTarget();
-    auto edgeOpt = MakePipelineEdge(readTarget);
+    std::optional<PipelineEdgeInfo> edgeOpt;
+    if (auto batchTarget = epNode.GetBatchReadTarget(); batchTarget) {
+      edgeOpt = MakePipelineEdge(batchTarget);
+    } else if (auto readTarget = epNode.GetReadTarget(); readTarget) {
+      edgeOpt = MakePipelineEdge(readTarget);
+    }
     if (!edgeOpt.has_value()) {
       return;
     }
@@ -299,12 +333,20 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
   std::vector<std::optional<ConstraintBox>> forwardConstraints(edges.size());
   std::vector<std::optional<ConstraintBox>> backwardConstraints(edges.size());
 
-  // Seed root EndpointNode outgoing edges with their available headroom.
+  // Seed root EndpointNode outgoing edges with their available headroom (and read batch cap for batch edges).
   for (const auto& [epRef, edgeId] : rootEdges) {
-    forwardConstraints[edgeId] = ConstraintBox::Make<Packet>(PacketConstraint{
-        .RequiredHeadroom = 0,
-        .AvailableHeadroom = epRef.get().GetAvailableReadHeadroom(),
-    });
+    if (edges[edgeId].Info.MessageType == std::type_index(typeid(std::span<Packet>))) {
+      forwardConstraints[edgeId] = ConstraintBox::Make<std::span<Packet>>(PacketBatchConstraint{
+          .PerPacket = PacketConstraint{.RequiredHeadroom = 0,
+                                        .AvailableHeadroom = epRef.get().GetAvailableReadHeadroom()},
+          .MaxBatchSize = epRef.get().GetReadBatchSize(),
+      });
+    } else {
+      forwardConstraints[edgeId] = ConstraintBox::Make<Packet>(PacketConstraint{
+          .RequiredHeadroom = 0,
+          .AvailableHeadroom = epRef.get().GetAvailableReadHeadroom(),
+      });
+    }
   }
 
   // Forward pass (producer -> consumer).
@@ -437,6 +479,11 @@ auto PipelineGraph::ResolveConstraintsFor(const std::optional<std::reference_wra
     }
     if (const auto* pktConstraint = resolved->TryGet<Packet>(); pktConstraint != nullptr) {
       epRef.get().BumpReadHeadroom(pktConstraint->RequiredHeadroom);
+    } else if (const auto* batchConstraint = resolved->TryGet<std::span<Packet>>(); batchConstraint != nullptr) {
+      epRef.get().BumpReadHeadroom(batchConstraint->PerPacket.RequiredHeadroom);
+      if (batchConstraint->MaxBatchSize > 0) {
+        epRef.get().SetEffectiveReadBatchSize(batchConstraint->MaxBatchSize);
+      }
     }
   }
 
@@ -459,13 +506,16 @@ auto PipelineGraph::GetSnapshot() const -> Interface::GraphSnapshot {
   for (const auto& entry : _Workers) {
     snapshot.Workers.push_back(entry.Worker->GetWorkerName());
     if (auto epNode = std::dynamic_pointer_cast<EndpointNode>(entry.Worker); epNode) {
-      if (auto readTarget = epNode->GetReadTarget(); readTarget) {
-        auto targetBase = std::dynamic_pointer_cast<PipelineNodeBase>(readTarget);
-        if (targetBase) {
-          addEdge(epNode->GetName(), targetBase->GetName());
-          if (visited.insert(targetBase).second) {
-            queue.push_back(std::move(targetBase));
-          }
+      std::shared_ptr<PipelineNodeBase> targetBase;
+      if (auto batchTarget = epNode->GetBatchReadTarget(); batchTarget) {
+        targetBase = std::dynamic_pointer_cast<PipelineNodeBase>(batchTarget);
+      } else if (auto readTarget = epNode->GetReadTarget(); readTarget) {
+        targetBase = std::dynamic_pointer_cast<PipelineNodeBase>(readTarget);
+      }
+      if (targetBase) {
+        addEdge(epNode->GetName(), targetBase->GetName());
+        if (visited.insert(targetBase).second) {
+          queue.push_back(std::move(targetBase));
         }
       }
     } else if (auto pipeNode = std::dynamic_pointer_cast<PipelineNodeBase>(entry.Worker); pipeNode) {

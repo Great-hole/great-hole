@@ -18,6 +18,7 @@
 #include "ErrorCode.hpp"
 #include "GetCurrentOmniFiber.hpp"
 #include "RemoteCall.hpp"
+#include "UdpBatchSend.hpp"
 #include "ResolverStaticEndpoint.hpp"
 #include "Select.hpp"
 #include "SelectPair.hpp"
@@ -173,6 +174,14 @@ auto Udp::WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel&
   co_return err;
 }
 
+auto Udp::WriteBatchTo(boost::asio::ip::udp::endpoint const& peer, std::span<Packet> packets,
+                       std::size_t& packetsWritten, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await UdpSendBatch(_Socket, peer, packets, packetsWritten, c,
+                                  [this, &peer](Packet& pkt, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
+                                    co_return co_await WriteTo(peer, pkt, cancel);
+                                  });
+}
+
 // ==================== UdpChannel ====================
 Udp::UdpChannel::UdpChannel(Udp& parent, boost::asio::ip::udp::endpoint peer) : _Parent(parent), _Peer(peer) {}
 Udp::UdpChannel::~UdpChannel() {}
@@ -220,6 +229,11 @@ auto Udp::UdpChannel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<Error
 
 auto Udp::UdpChannel::Write(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> {
   co_return co_await _Parent.WriteTo(_Peer, p, c);
+}
+
+auto Udp::UdpChannel::WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+    -> Omni::Fiber::Coroutine<ErrorCode> {
+  co_return co_await _Parent.WriteBatchTo(_Peer, packets, packetsWritten, cancel);
 }
 
 } // namespace gh

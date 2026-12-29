@@ -146,3 +146,48 @@ TEST(TunTest, OptionsConfigurationAndTriggeredCancel) {
   RunEventLoop(ioContext);
   EXPECT_TRUE(testPassed);
 }
+
+TEST(TunTest, ReadBatchDrainsQueuedPacketsAndPreservesHeadroom) {
+  boost::asio::io_context ioContext;
+  Omni::Fiber::AsioExecutor executor(ioContext.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  std::array<int, 2> fds{-1, -1};
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds.data()), 0);
+  auto tun = std::make_shared<Tun>(ioContext.get_executor(), "tun_batch", fds[0]);
+  const int peerFd = fds[1];
+  bool passed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    EXPECT_FALSE(co_await tun->Start());
+    const std::string p1 = "alpha";
+    const std::string p2 = "bravo";
+    const std::string p3 = "charlie";
+    EXPECT_EQ(::send(peerFd, p1.data(), p1.size(), 0), static_cast<ssize_t>(p1.size()));
+    EXPECT_EQ(::send(peerFd, p2.data(), p2.size(), 0), static_cast<ssize_t>(p2.size()));
+    EXPECT_EQ(::send(peerFd, p3.data(), p3.size(), 0), static_cast<ssize_t>(p3.size()));
+
+    std::vector<Packet> batch;
+    for (int i = 0; i < 4; ++i) {
+      batch.emplace_back(64, 8);
+    }
+    std::size_t count = 0;
+    Cancel cancel;
+    EXPECT_FALSE(co_await tun->ReadBatch(batch, count, cancel));
+    EXPECT_EQ(count, 3U);
+    EXPECT_EQ(batch[0].FrontSpace(), 8U);
+    EXPECT_EQ(batch[1].FrontSpace(), 8U);
+    EXPECT_EQ(batch[2].FrontSpace(), 8U);
+    EXPECT_EQ(std::string(batch[0].Data().begin(), batch[0].Data().end()), p1);
+    EXPECT_EQ(std::string(batch[1].Data().begin(), batch[1].Data().end()), p2);
+    EXPECT_EQ(std::string(batch[2].Data().begin(), batch[2].Data().end()), p3);
+
+    ::close(peerFd);
+    EXPECT_FALSE(co_await tun->Stop());
+    passed = true;
+    co_return;
+  });
+
+  RunEventLoop(ioContext);
+  EXPECT_TRUE(passed);
+}

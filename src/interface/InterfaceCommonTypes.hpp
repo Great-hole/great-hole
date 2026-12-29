@@ -58,6 +58,16 @@ struct TrafficStats {
     BackwardPackets++;
   }
 
+  void OnForwardBatch(uint64_t packets, uint64_t bytes) {
+    ForwardPackets += packets;
+    ForwardBytes += bytes;
+  }
+
+  void OnBackwardBatch(uint64_t packets, uint64_t bytes) {
+    BackwardPackets += packets;
+    BackwardBytes += bytes;
+  }
+
   auto operator+=(const TrafficStats& other) -> TrafficStats& {
     ForwardBytes += other.ForwardBytes;
     BackwardBytes += other.BackwardBytes;

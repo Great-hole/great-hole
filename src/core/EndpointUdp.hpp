@@ -2,7 +2,9 @@
 
 #include <expected>
 #include <map>
+#include <cstddef>
 #include <memory>
+#include <span>
 
 #include <boost/asio.hpp>
 
@@ -37,6 +39,8 @@ public:
   auto CreateChannel(std::shared_ptr<ResolverEndpoint> resolver) -> Omni::Fiber::Coroutine<std::shared_ptr<UdpChannel>>;
   auto RemoveChannel(boost::asio::ip::udp::endpoint const& peer) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto WriteBatchTo(boost::asio::ip::udp::endpoint const& peer, std::span<Packet> packets,
+                    std::size_t& packetsWritten, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
 
 protected:
@@ -66,6 +70,8 @@ public:
 
   auto Read(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
+  auto WriteBatch(std::span<Packet> packets, std::size_t& packetsWritten, Cancel& cancel)
+      -> Omni::Fiber::Coroutine<ErrorCode> override;
 
   auto GetName() const -> std::string override;
   auto DoStart() -> Omni::Fiber::Coroutine<ErrorCode> override;
