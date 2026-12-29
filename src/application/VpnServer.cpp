@@ -24,11 +24,48 @@ VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_p
                 std::move(filter), fecConfig) {}
 
 VpnServer::VpnServer(std::shared_ptr<EndpointTunSplitIp> tunSplit, std::shared_ptr<MuxTransport> transport,
-                     std::shared_ptr<Filter> filter, std::optional<FecConfig> fecConfig)
+                     std::shared_ptr<Filter> filter, std::optional<FecConfig> fecConfig,
+                     std::shared_ptr<TunnelStatsLogger> statsLogger)
     : _TunSplit(std::move(tunSplit)), _Transport(std::move(transport)), _Filter(std::move(filter)),
-      _FecConfig(fecConfig) {
+      _FecConfig(fecConfig), _StatsLogger(std::move(statsLogger)) {
   if (_Transport) {
     _Transport->SetChannelNotification(*this);
+    if (_StatsLogger) {
+      _StatsLogger->WatchMuxTransport(_Transport);
+    }
+  }
+}
+
+void VpnServer::SetStatsLogger(std::shared_ptr<TunnelStatsLogger> statsLogger) {
+  if (_State != State::kNone) {
+    if (_AttachedStatsWorker && statsLogger != _AttachedStatsWorker) {
+      throw std::logic_error(
+          "VpnServer::SetStatsLogger: cannot replace or detach stats logger owned by running VpnServer");
+    }
+    if (statsLogger && statsLogger->GetState() == ServiceBase::State::kNone && !statsLogger->IsSamplingActive()) {
+      throw std::logic_error("VpnServer::SetStatsLogger: cannot attach unstarted stats logger after Start()");
+    }
+  }
+  _StatsLogger = std::move(statsLogger);
+  if (_StatsLogger) {
+    if (_Transport) {
+      _StatsLogger->WatchMuxTransport(_Transport);
+    }
+    for (const auto& [psk, endpoint] : _Endpoints) {
+      (void)psk;
+      if (!endpoint) {
+        continue;
+      }
+      if (endpoint->TunNode) {
+        _StatsLogger->WatchEndpointNode(endpoint->TunNode);
+      }
+      if (endpoint->TransportChannel) {
+        _StatsLogger->WatchEndpoint(endpoint->TransportChannel);
+      }
+      if (endpoint->FecSessionPtr) {
+        _StatsLogger->WatchFecSession(endpoint->FecSessionPtr);
+      }
+    }
   }
 }
 
@@ -51,6 +88,7 @@ auto VpnServer::CleanupPeerSession(PeerSession& endpoint, bool removeTransport) 
   auto transportNode = std::move(endpoint.TransportNode);
   auto fecEncode = std::move(endpoint.FecEncodeWorker);
   auto fecDecode = std::move(endpoint.FecDecodeWorker);
+  endpoint.FecSessionPtr.reset();
   auto tunChannel = std::move(endpoint.TunChannel);
 
   if (tunNode || transportNode || fecEncode || fecDecode) {
@@ -188,10 +226,11 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
     }
 
     std::shared_ptr<PipelineSink<Packet>> tunToTransport = wireOut;
+    std::shared_ptr<FecSession> fecSession;
     std::shared_ptr<FecEncodeNode> fecEncode;
     std::shared_ptr<FecDecodeNode> fecDecode;
     if (_FecConfig.has_value() && _Transport) {
-      auto fecSession = std::make_shared<FecSession>(*_FecConfig);
+      fecSession = std::make_shared<FecSession>(*_FecConfig);
       const auto exec = _Transport->GetResolveFor().GetExecutor();
       fecEncode = std::make_shared<FecEncodeNode>(std::format("VpnServer:fec-enc[{}]", transportName), fecSession, exec,
                                                   std::move(wireOut));
@@ -254,9 +293,18 @@ auto VpnServer::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
       co_return;
     }
 
+    if (_StatsLogger) {
+      _StatsLogger->WatchEndpointNode(tunNode);
+      _StatsLogger->WatchEndpoint(ep->TransportChannel);
+      if (fecSession) {
+        _StatsLogger->WatchFecSession(fecSession);
+      }
+    }
+
     ep->TunChannel = std::move(tunChannel);
     ep->TunNode = std::move(tunNode);
     ep->TransportNode = std::move(transportNode);
+    ep->FecSessionPtr = std::move(fecSession);
     ep->FecEncodeWorker = std::move(fecEncode);
     ep->FecDecodeWorker = std::move(fecDecode);
   });
@@ -291,6 +339,20 @@ auto VpnServer::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_return err;
   }
 
+  if (_StatsLogger) {
+    if (_Transport) {
+      _StatsLogger->WatchMuxTransport(_Transport);
+    }
+    if (_StatsLogger->GetState() == ServiceBase::State::kNone && !_StatsLogger->IsSamplingActive()) {
+      auto statsErr = co_await _Graph->AttachWorker(_StatsLogger);
+      if (statsErr) {
+        BOOST_LOG_TRIVIAL(warning) << "VpnServer: Failed to attach TunnelStatsLogger worker: " << statsErr.message();
+      } else {
+        _AttachedStatsWorker = _StatsLogger;
+      }
+    }
+  }
+
   if (_Transport) {
     std::vector<std::shared_ptr<PeerSession>> peers;
     peers.reserve(_Endpoints.size());
@@ -323,6 +385,7 @@ auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
     co_await _Graph->Stop();
     _Graph.reset();
   }
+  _AttachedStatsWorker.reset();
 
   std::vector<std::shared_ptr<PeerSession>> peers;
   peers.reserve(_Endpoints.size());
@@ -333,6 +396,7 @@ auto VpnServer::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {
   for (auto& endpoint : peers) {
     endpoint->TunNode.reset();
     endpoint->TransportNode.reset();
+    endpoint->FecSessionPtr.reset();
     endpoint->FecEncodeWorker.reset();
     endpoint->FecDecodeWorker.reset();
     if (auto tunChannel = std::move(endpoint->TunChannel)) {

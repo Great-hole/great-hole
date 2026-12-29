@@ -49,6 +49,7 @@ public:
 
   auto AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode>;
+  [[nodiscard]] auto HasWorker(const std::shared_ptr<GraphWorkerNode>& worker) const -> bool;
 
   // Runs forward + backward constraint propagation over the active DAG, checks
   // satisfiability, rejects cycles, and bumps EndpointNode read headroom as needed.

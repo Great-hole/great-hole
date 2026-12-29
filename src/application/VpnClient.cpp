@@ -120,9 +120,10 @@ auto VpnClient::Mark::Validate() const -> bool {
 VpnClient::RunningContext::RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode,
                                           std::shared_ptr<Endpoint> tun, std::shared_ptr<MuxTransport> transport,
                                           std::shared_ptr<gh::Filter> filter, std::optional<FecConfig> fec,
+                                          std::shared_ptr<TunnelStatsLogger> statsLogger,
                                           std::weak_ptr<gh::SplitRule> vpnSplitRule)
     : Mode(std::move(mode)), Tun(std::move(tun)), Transport(std::move(transport)), Filter(std::move(filter)),
-      Fec(fec), VpnSplitRule(std::move(vpnSplitRule)),
+      Fec(fec), StatsLogger(std::move(statsLogger)), VpnSplitRule(std::move(vpnSplitRule)),
       Graph(std::make_shared<PipelineGraph>(std::format("VpnClientGraph[{}]", Transport->GetName()))),
       OsEndpoint(std::make_shared<EndpointNode>(Tun, std::format("OsEndpoint[{}]", Tun->GetName()))),
       OsFanIn(std::make_shared<FanInNode<Packet>>("OsFanIn", OsEndpoint->GetOutputSink())),
@@ -192,7 +193,7 @@ auto VpnClient::StartWithOptions(std::unique_ptr<RoutingMode> routingMode, Tunne
 
   assert(!_RunningContext.has_value());
   _RunningContext.emplace(*this, std::move(routingMode), std::move(tun), std::move(transport), std::move(filter),
-                          fecCfg, std::move(vpnSplitRule));
+                          fecCfg, std::move(options.StatsLogger), std::move(vpnSplitRule));
 
   auto err = co_await ServiceBase::Start();
   if (err) {
@@ -288,6 +289,18 @@ auto VpnClient::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
     _RunningContext->Transport->SetChannelNotification(UdpDynMux::_NoopChannelNotification);
     _RunningContext.reset();
     co_return err;
+  }
+
+  if (_RunningContext->StatsLogger) {
+    _RunningContext->StatsLogger->WatchEndpointNode(_RunningContext->OsEndpoint);
+    _RunningContext->StatsLogger->WatchMuxTransport(_RunningContext->Transport);
+    if (_RunningContext->StatsLogger->GetState() == ServiceBase::State::kNone &&
+        !_RunningContext->StatsLogger->IsSamplingActive()) {
+      auto statsErr = co_await _RunningContext->Graph->AttachWorker(_RunningContext->StatsLogger);
+      if (statsErr) {
+        BOOST_LOG_TRIVIAL(warning) << GetName() << ": Failed to attach TunnelStatsLogger: " << statsErr.message();
+      }
+    }
   }
 
   for (auto& localEp : _RunningContext->Mode->GetLocalEndpoints()) {
@@ -466,6 +479,7 @@ auto VpnClient::StopEndpoint(const std::weak_ptr<VpnClientSession>& weak) -> Omn
             .BranchNode = std::move(data.BranchNode),
             .OutboundSink = std::move(data.OutboundSink),
             .InboundTarget = std::move(data.InboundTarget),
+            .FecSessionPtr = std::move(data.FecSessionPtr),
             .FecEncodeWorker = std::move(data.FecEncodeWorker),
             .FecDecodeWorker = std::move(data.FecDecodeWorker),
         };
@@ -532,10 +546,11 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
             std::make_shared<VpnInboundNode>(std::format("VpnInbound[{}]", sessionTag), *_ConnectionTracker,
                                              *_RunningContext->Mode, session, _RunningContext->OsFanIn);
 
+        std::shared_ptr<FecSession> fecSession;
         std::shared_ptr<FecEncodeNode> fecEncode;
         std::shared_ptr<FecDecodeNode> fecDecode;
         if (_RunningContext->Fec.has_value()) {
-          auto fecSession = std::make_shared<FecSession>(*_RunningContext->Fec);
+          fecSession = std::make_shared<FecSession>(*_RunningContext->Fec);
           fecEncode = std::make_shared<FecEncodeNode>(std::format("FecEnc[{}]", sessionTag), fecSession,
                                                       _Executor, std::move(wireOut));
           outboundSink = fecEncode;
@@ -587,11 +602,19 @@ auto VpnClient::OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& targe
           co_return std::monostate{};
         }
 
+        if (_RunningContext->StatsLogger) {
+          _RunningContext->StatsLogger->WatchEndpoint(data.Channel);
+          if (fecSession) {
+            _RunningContext->StatsLogger->WatchFecSession(fecSession);
+          }
+        }
+
         _Callbacks.OnEndpointStateChanged(session, TunnelState::Running, "");
         co_return VpnClientSession::ActionStarted{.Channel = data.Channel,
                                                   .BranchNode = std::move(branchNode),
                                                   .OutboundSink = std::move(outboundSink),
                                                   .InboundTarget = std::move(inboundTarget),
+                                                  .FecSessionPtr = std::move(fecSession),
                                                   .FecEncodeWorker = std::move(fecEncode),
                                                   .FecDecodeWorker = std::move(fecDecode)};
       },

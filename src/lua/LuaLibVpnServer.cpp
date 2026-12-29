@@ -43,10 +43,25 @@ static auto VpnServerNew(lua_State* L) -> int {
     }
   }
 
-  LuaVpnServer::MakeShared(L, tun, std::move(transport), std::move(filter), fecConfig);
+  std::shared_ptr<TunnelStatsLogger> statsLogger;
+  if (lua_gettop(L) >= 5 && !lua_isnil(L, 5)) {
+    statsLogger = *LuaTunnelStatsLogger::Get(L, 5);
+  }
+
+  LuaVpnServer::MakeShared(L, tun, std::move(transport), std::move(filter), fecConfig, std::move(statsLogger));
   luaL_getmetatable(L, LuaVpnServer::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;
+}
+
+static auto VpnServerSetStatsLogger(lua_State* L) -> int {
+  auto& srv = *LuaVpnServer::Get(L, 1);
+  if (lua_gettop(L) < 2 || lua_isnil(L, 2)) {
+    srv->SetStatsLogger(nullptr);
+  } else {
+    srv->SetStatsLogger(*LuaTunnelStatsLogger::Get(L, 2));
+  }
+  return 0;
 }
 
 static void VpnServerRegisterPeer(lua_State* L) {
@@ -144,6 +159,7 @@ static const struct luaL_Reg kVpnServerMetatable[] = {
     {"register_peer", SafeYield<VpnServerRegisterPeer>},
     {"unregister_peer", SafeYield<VpnServerUnregisterPeer>},
     {"as_udp_dyn_mux_channel_notification", SafeCall<VpnServerAsUdpDynMuxChannelNotification>},
+    {"set_stats_logger", SafeCall<VpnServerSetStatsLogger>},
     {"snapshot", SafeCall<VpnServerSnapshot>},
     {"start", SafeYield<VpnServerStart>},
     {"stop", SafeYield<VpnServerStop>},
@@ -169,6 +185,8 @@ void RegisterVpnServer(lua_State* L, LuaInterface& interface) {
   lua_setfield(L, -2, "__index");
   luaL_setfuncs(L, kChannelNotificationMetatable, 0);
   lua_pop(L, 1);
+
+  RegisterTunnelStats(L, interface);
 }
 
 } // namespace gh

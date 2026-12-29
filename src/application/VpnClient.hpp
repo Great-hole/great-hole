@@ -34,6 +34,7 @@
 #include "ServiceBase.hpp"
 #include "SplitRule.hpp"
 #include "StateMachine.hpp"
+#include "TunnelStatsLogger.hpp"
 #include "VpnRoutingNode.hpp"
 
 namespace gh {
@@ -47,6 +48,7 @@ public:
     std::shared_ptr<MuxTransport> Transport;
     std::optional<std::shared_ptr<gh::Filter>> CustomFilter;
     std::optional<FecConfig> Fec;
+    std::shared_ptr<TunnelStatsLogger> StatsLogger;
   };
 
   class Mark : public ConnectionMark, public PacketMark {
@@ -155,13 +157,15 @@ private:
 
     RunningContext(VpnClient& parent, std::unique_ptr<RoutingMode> mode, std::shared_ptr<Endpoint> tun,
                    std::shared_ptr<MuxTransport> transport, std::shared_ptr<gh::Filter> filter,
-                   std::optional<FecConfig> fec, std::weak_ptr<gh::SplitRule> vpnSplitRule);
+                   std::optional<FecConfig> fec, std::shared_ptr<TunnelStatsLogger> statsLogger,
+                   std::weak_ptr<gh::SplitRule> vpnSplitRule);
 
     std::unique_ptr<RoutingMode> Mode;
     std::shared_ptr<Endpoint> Tun;
     std::shared_ptr<MuxTransport> Transport;
     std::shared_ptr<gh::Filter> Filter;
     std::optional<FecConfig> Fec;
+    std::shared_ptr<TunnelStatsLogger> StatsLogger;
     std::weak_ptr<gh::SplitRule> VpnSplitRule;
 
     std::shared_ptr<PipelineGraph> Graph;
@@ -220,6 +224,7 @@ public:
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<FecSession> FecSessionPtr;
     std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
     std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
@@ -228,6 +233,7 @@ public:
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<FecSession> FecSessionPtr;
     std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
     std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
@@ -254,11 +260,13 @@ public:
     explicit StateRunningData(ActionStarted action)
         : Channel(std::move(action.Channel)), BranchNode(std::move(action.BranchNode)),
           OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)),
-          FecEncodeWorker(std::move(action.FecEncodeWorker)), FecDecodeWorker(std::move(action.FecDecodeWorker)) {}
+          FecSessionPtr(std::move(action.FecSessionPtr)), FecEncodeWorker(std::move(action.FecEncodeWorker)),
+          FecDecodeWorker(std::move(action.FecDecodeWorker)) {}
     std::shared_ptr<Endpoint> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<FecSession> FecSessionPtr;
     std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
     std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };
@@ -266,12 +274,14 @@ public:
     explicit StateStoppingData(ActionStop action)
         : Channel(std::move(action.Channel)), BranchNode(std::move(action.BranchNode)),
           OutboundSink(std::move(action.OutboundSink)), InboundTarget(std::move(action.InboundTarget)),
-          FecEncodeWorker(std::move(action.FecEncodeWorker)), FecDecodeWorker(std::move(action.FecDecodeWorker)) {}
+          FecSessionPtr(std::move(action.FecSessionPtr)), FecEncodeWorker(std::move(action.FecEncodeWorker)),
+          FecDecodeWorker(std::move(action.FecDecodeWorker)) {}
 
     std::shared_ptr<Endpoint> Channel;
     std::shared_ptr<EndpointNode> BranchNode;
     std::shared_ptr<PipelineSink<Packet>> OutboundSink;
     std::shared_ptr<PipelineSink<Packet>> InboundTarget;
+    std::shared_ptr<FecSession> FecSessionPtr;
     std::shared_ptr<GraphWorkerNode> FecEncodeWorker;
     std::shared_ptr<GraphWorkerNode> FecDecodeWorker;
   };

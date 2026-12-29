@@ -127,6 +127,7 @@ class TcpPool;
 class Udp;
 class UdpMux;
 class EndpointTunSplitIp;
+class TunnelStatsLogger;
 class VpnServer;
 
 using LuaPipelineGraph = LuaSafeUserData<"Hole.graph", std::shared_ptr<PipelineGraph>>;
@@ -146,6 +147,7 @@ using LuaUdp = LuaSafeUserData<"Hole.udp", std::shared_ptr<Udp>>;
 using LuaUdpMux = LuaSafeUserData<"Hole.udp-mux-server", std::shared_ptr<UdpMux>>;
 using LuaUdpDynMux = LuaSafeUserData<"Hole.udp-dyn-mux", std::shared_ptr<UdpDynMux>>;
 using LuaTunSplitIp = LuaSafeUserData<"Hole.tun-split-ip", std::shared_ptr<EndpointTunSplitIp>>;
+using LuaTunnelStatsLogger = LuaSafeUserData<"Hole.stats-logger", std::shared_ptr<TunnelStatsLogger>>;
 using LuaVpnServer = LuaSafeUserData<"Hole.vpn-server", std::shared_ptr<VpnServer>>;
 using LuaChannelNotification =
     LuaSafeUserData<"Hole.channel-notification", std::shared_ptr<UdpDynMux::ChannelNotification>>;
@@ -220,6 +222,7 @@ void RegisterUdp(lua_State* L, LuaInterface& interface);
 void RegisterUdpMux(lua_State* L, LuaInterface& interface);
 void RegisterUdpDynMux(lua_State* L, LuaInterface& interface);
 void RegisterTunSplitIp(lua_State* L, LuaInterface& interface);
+void RegisterTunnelStats(lua_State* L, LuaInterface& interface);
 void RegisterVpnServer(lua_State* L, LuaInterface& interface);
 
 } // namespace gh

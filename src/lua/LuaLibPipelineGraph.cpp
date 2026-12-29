@@ -16,6 +16,7 @@
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
 #include "PipelineRoutingNodes.hpp"
+#include "TunnelStatsLogger.hpp"
 
 namespace gh {
 
@@ -72,6 +73,9 @@ auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWo
   }
   if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
     return *epNode;
+  }
+  if (auto* stats = LuaTunnelStatsLogger::TryGet(L, index)) {
+    return *stats;
   }
   throw std::runtime_error("expected graph worker node");
 }
@@ -200,6 +204,13 @@ void GraphReplaceEndpoint(lua_State* L) {
   });
 }
 
+auto GraphHasWorker(lua_State* L) -> int {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto worker = CheckLuaGraphWorkerNode(L, 2);
+  lua_pushboolean(L, graph->HasWorker(worker) ? 1 : 0);
+  return 1;
+}
+
 auto GraphSnapshot(lua_State* L) -> int {
   auto& graph = *LuaPipelineGraph::Get(L, 1);
   PushGraphSnapshot(L, graph->GetSnapshot());
@@ -220,6 +231,7 @@ const auto kGraphMethods = std::to_array<const struct luaL_Reg>({
     {.name = "detach", .func = SafeYield<GraphDetach>},
     {.name = "attach_worker", .func = SafeYield<GraphAttachWorker>},
     {.name = "detach_worker", .func = SafeYield<GraphDetachWorker>},
+    {.name = "has_worker", .func = SafeCall<GraphHasWorker>},
     {.name = "replace_endpoint", .func = SafeYield<GraphReplaceEndpoint>},
     {.name = "snapshot", .func = SafeCall<GraphSnapshot>},
     {.name = "name", .func = SafeCall<GraphName>},

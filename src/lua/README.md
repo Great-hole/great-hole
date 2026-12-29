@@ -23,14 +23,22 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.filter_chacha20_poly1305(key [, opts])` -> `Filter` (RFC 8439 AEAD; `opts`: `{ replay_protection = bool }`). Cloned per peer/session automatically by `VpnServer`/`VpnClient`.
 - `hole.filter_loss(opts)` -> `Filter` (`FilterLossSimulator`, `opts`: `{ pattern = 0..6 | string, rate = float, rate2 = float, burst = int, seed = int, drop_control_frames = bool }`).
 
+### Telemetry & Bounded CSV Stats Logger
+- `hole.stats_logger([opts])` (alias `hole.fec_stats([opts])`) -> `TunnelStatsLogger` (usable both standalone via `:start()`/`:stop()` and as a `GraphWorkerNode` via `graph:attach_worker(stats)` or `graph:connect_fec(..., { stats = stats })`)
+  - `hole.is_stats_logger(value)` -> `boolean`
+  - `opts`: `{ enabled = true, interval_ms = 60000, sys_interval_ms = 10000, csv = true, csv_dir = "/var/log/great-hole/stats", prefix = "tunnel-stats", sys_interface = "", keep_days = 7, max_file_mb = 8, max_total_mb = 64, min_free_mb = 256, event_log = true, ring_entries = 3600 }`
+  - `stats:watch(target)` (`FecSession` | `FecEncodeNode` | `FecDecodeNode` | `EndpointNode` | `Endpoint` | `TcpPool` | `FakeTcp` | `VpnServer`)
+  - `stats:sample_now()` / `stats:flush()` / `stats:snapshot()` (alias `stats:stats()`)
+
 ### VPN Server
-- `hole.vpn_server(tun_split, transport [, filter [, fec]])` -> `VpnServer`
+- `hole.vpn_server(tun_split, transport [, filter [, fec [, stats_logger]]])` -> `VpnServer`
   - `transport`: `UdpDynMux`, `TcpPool`, or `FakeTcp`
   - `filter` (optional): a single `Filter` userdata or `nil` (e.g. `hole.filter_chacha20_poly1305(key32)`). Cloned per peer automatically via `Filter::Clone()`.
   - `fec` (optional): `FecSession` userdata or FEC configuration table (`{ overhead = 0.25, algo = "ewma_dynamic", ... }`)
   - `vpn:start()` / `vpn:stop()`
   - `vpn:register_peer(psk, { ip1, ip2, ... })` (`psk`: 16..64 bytes)
   - `vpn:unregister_peer(psk)` (`psk`: 16..64 bytes)
+  - `vpn:set_stats_logger(stats_logger | nil)` (throws if replacing an attached owned logger or passing an unstarted logger while running)
   - `vpn:as_udp_dyn_mux_channel_notification()`
   - `vpn:snapshot()` -> `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } } | nil`
 
@@ -50,6 +58,7 @@ Control-plane owner for worker fibers and DAG routing.
 - `graph:detach(ep_node)` — Detaches and joins the `EndpointNode` worker.
 - `graph:attach_worker(worker)` — Attaches a `GraphWorkerNode` (such as `FecEncodeNode` or `FecDecodeNode`) to the graph.
 - `graph:detach_worker(worker)` — Detaches and joins a `GraphWorkerNode`.
+- `graph:has_worker(worker)` -> `boolean` — Returns whether `worker` is currently attached to the graph.
 - `graph:replace_endpoint(ep_node, new_ep)` — Hot-swaps the underlying `Endpoint` of a running `EndpointNode`.
 - `graph:snapshot()` -> `{ workers = { string... }, edges = { { from = string, to = string }... } }`
 - `graph:name()` -> `string`
@@ -96,7 +105,7 @@ Creates a bidirectional link between two endpoints (or existing `EndpointNode`s)
 
 #### `graph:connect_fec(inner, outer, session_or_opts [, opts])` -> `{ inner, outer, encode, decode, session, stats = fn, detach = fn }`
 Wires a bidirectional FEC-protected link (`inner -> fec_encode -> [filter] -> outer` and `outer -> [filter reverse] -> fec_decode -> inner`) and attaches all endpoint and FEC timer workers atomically with rollback on error.
-- `opts`: `{ filter = Filter, name_inner = string, name_outer = string, encode_name = string, decode_name = string, filter_name_out = string, filter_name_in = string }`
+- `opts`: `{ filter = Filter, stats = TunnelStatsLogger, attach_stats = boolean, name_inner = string, name_outer = string, encode_name = string, decode_name = string, filter_name_out = string, filter_name_in = string }`
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`
 Attaches a unidirectional path `src -> [filter] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.

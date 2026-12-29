@@ -99,6 +99,10 @@ auto PipelineGraph::AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
   co_return res.value();
 }
 
+auto PipelineGraph::HasWorker(const std::shared_ptr<GraphWorkerNode>& worker) const -> bool {
+  return worker && _Workers.contains(worker);
+}
+
 auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode> {
   if (_State != State::kRunning) {
     co_return ErrorCode{};

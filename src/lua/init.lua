@@ -110,11 +110,18 @@ if graph_methods then
       end
     end
 
+    local stats_worker = opts.stats
+    local attach_stats_here = (stats_worker ~= nil and opts.attach_stats ~= false and not self:has_worker(stats_worker))
+
     local ok, err = pcall(function()
       self:attach_worker(fec_enc)
       attached_workers[#attached_workers + 1] = fec_enc
       self:attach_worker(fec_dec)
       attached_workers[#attached_workers + 1] = fec_dec
+      if attach_stats_here then
+        self:attach_worker(stats_worker)
+        attached_workers[#attached_workers + 1] = stats_worker
+      end
       self:attach(inner_node, fec_enc)
       attached_eps[#attached_eps + 1] = inner_node
       self:attach(outer_node, dec_entry)
@@ -123,6 +130,14 @@ if graph_methods then
     if not ok then
       rollback()
       error(err, 0)
+    end
+
+    if stats_worker ~= nil then
+      stats_worker:watch(session)
+      stats_worker:watch(inner_node)
+      if not hole.is_endpoint_node(outer) then
+        pcall(stats_worker.watch, stats_worker, outer)
+      end
     end
 
     local graph = self

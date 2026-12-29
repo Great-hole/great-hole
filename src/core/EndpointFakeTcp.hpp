@@ -128,6 +128,7 @@ public:
 
   [[nodiscard]] auto AuthFailures() const noexcept -> uint64_t { return _AuthFailures; }
   [[nodiscard]] auto TarpitActivations() const noexcept -> uint64_t { return _TarpitActivations; }
+  [[nodiscard]] auto GetAggregateStatsSnapshot() const noexcept -> FakeTcpStatsSnapshot;
   [[nodiscard]] auto GetName() const -> std::string override;
 
 protected:

@@ -228,3 +228,15 @@ Sessions are represented by `VpnClientSession`, which manages its state via an e
   - `ShouldBypassConnection(const ConnectionTracker::ConnectionKey&)` prevents tunnel self-capture loops in `VpnClient::Resolve(...)` across both UDP (`LocalPort`) and TCP/FakeTcp (listener port, active `ConnSlot` local ephemeral ports, and resolved remote peer `(RemoteAddress, RemotePort)` endpoints).
 - **Per-Session RS(256) FEC (`FecEncodeNode` / `FecDecodeNode`)**:
   - When `std::optional<FecConfig>` is configured on `VpnServer` or `VpnClient` (`TunnelOptions::Fec` / `RoutingMode::CreateFecConfig()`), each established session allocates a shared `FecSession` pairing `FecEncodeNode` (`inner -> FecEncodeNode -> [FilterNode fwd] -> TransportSink`) and `FecDecodeNode` (`TransportNode -> [FilterNode rev] -> FecDecodeNode -> inner`), attaching both `GraphWorkerNode`s to `PipelineGraph` on session establishment and detaching them cleanly on session close.
+
+---
+
+## Bounded Async C++ Telemetry & CSV Logger (`TunnelStatsLogger`)
+
+- **Zero Data-Plane Blocking**: `TunnelStatsLogger` (`TunnelStatsLogger.hpp/.cpp`, implementing both `ServiceBase` and `GraphWorkerNode`) harvests lock-free / in-memory snapshots from registered `FecSession`, `EndpointNode`, `TcpPool`, `FakeTcp`, `MuxTransport`, and OS interface/process counters, updates a fixed-capacity in-memory circular buffer, and enqueues rows non-blockingly (`AsyncQueueCapacity = 256`) to a dedicated background C++ writer thread (`_WriterThread`) that performs all filesystem rotation, quota scans, and row-level `fflush()`.
+- **4-Layer Disk-Full Protection**:
+  1. **True Runtime Midnight + Size Rotation**: Automatically rotates on UTC date rollover (`<prefix>-<YYYYMMDD>.csv`) and whenever the active file reaches `MaxFileBytes` (`<prefix>-<YYYYMMDD>.<seq>.csv`, default `8 MiB`).
+  2. **Hard Directory Byte Quota (`MaxTotalBytes`, default `64 MiB`)**: Evicts oldest `<prefix>-*.csv` chunks before opening/rotating and periodically during writes so total CSV disk usage is bounded by a strict mathematical ceiling without touching unrelated files.
+  3. **Retention Pruning (`KeepDays`, default `7`)**: Deletes inactive `<prefix>-*.csv` files older than `KeepDays`.
+  4. **Free-Disk-Space Circuit Breaker (`MinFreeDiskBytes`, default `256 MiB`)**: Checks `std::filesystem::space()` before writing; pauses disk I/O with rate-limited (10-minute cooldown) warnings if free disk drops below threshold and auto-resumes when space recovers.
+- **Monotonic Reconnect Accounting & Multi-Worker Isolation**: Folds counters from expired `std::weak_ptr` session handles into retired accumulators so CSV totals never regress across session reconnects, and automatically suffixes `-w<worker_id>` when `WorkerCount > 1`.

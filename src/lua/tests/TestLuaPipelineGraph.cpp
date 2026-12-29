@@ -238,3 +238,53 @@ TEST(LuaPipelineGraphTest, TransportCipherValidationNilOptionalsAndConnectOneWay
     u2:stop()
   )lua");
 }
+
+
+TEST(LuaPipelineGraphTest, ConnectFecSharesStatsWorkerAndSkipsWatchOnFailure) {
+  RunLuaTestScript(R"lua(
+    local g = hole.graph("stats-share-test")
+    g:start()
+
+    local stats = hole.stats_logger({ csv = false, interval_ms = 60000 })
+    assert(hole.is_stats_logger(stats))
+    assert(not g:has_worker(stats))
+
+    local u1 = hole.udp(0)
+    local u2 = hole.udp(0)
+    local u3 = hole.udp(0)
+    local u4 = hole.udp(0)
+    u1:start(); u2:start(); u3:start(); u4:start()
+    local c1 = u1:create_channel("127.0.0.1", 19101)
+    local c2 = u2:create_channel("127.0.0.1", 19102)
+    local c3 = u3:create_channel("127.0.0.1", 19103)
+    local c4 = u4:create_channel("127.0.0.1", 19104)
+
+    -- First tunnel attaches stats worker.
+    local t1 = g:connect_fec(c1, c2, { overhead = 0.25 }, { stats = stats })
+    assert(g:has_worker(stats))
+
+    -- Second tunnel reuses already-attached stats worker; detaching t2 must keep stats attached.
+    local t2 = g:connect_fec(c3, c4, { overhead = 0.25 }, { stats = stats })
+    assert(g:has_worker(stats))
+    t2.detach()
+    assert(g:has_worker(stats))
+
+    -- Failed connect_fec on a stopped graph must not attach or pollute stats watches.
+    local stopped_g = hole.graph("stopped-stats-test")
+    local fresh_stats = hole.stats_logger({ csv = false, interval_ms = 60000 })
+    local ok = pcall(function()
+      stopped_g:connect_fec(c3, c4, { overhead = 0.25 }, { stats = fresh_stats })
+    end)
+    assert(not ok)
+    assert(not stopped_g:has_worker(fresh_stats))
+    fresh_stats:sample_now()
+    local snap = fresh_stats:snapshot()
+    assert(snap.fwd_pkts == 0 and snap.bwd_pkts == 0)
+
+    t1.detach()
+    assert(g:has_worker(stats))
+
+    g:stop()
+    u4:stop(); u3:stop(); u2:stop(); u1:stop()
+  )lua");
+}
