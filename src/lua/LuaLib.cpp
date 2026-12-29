@@ -37,6 +37,7 @@ static auto HoleOpen(lua_State* L) -> int {
   RegisterEndpoint(L, interface);
   RegisterUdp(L, interface);
   RegisterTcpPool(L, interface);
+  RegisterFakeTcp(L, interface);
   RegisterUdpMux(L, interface);
   RegisterUdpDynMux(L, interface);
   RegisterTunSplitIp(L, interface);
