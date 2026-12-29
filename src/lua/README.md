@@ -20,6 +20,7 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 
 ### Filters
 - `hole.filter_xor(key)` -> `Filter` (XOR key must be at least 32 bytes).
+- `hole.filter_loss(opts)` -> `Filter` (`FilterLossSimulator`, `opts`: `{ pattern = 0..6 | string, rate = float, rate2 = float, burst = int, seed = int, drop_control_frames = bool }`).
 
 ### VPN Server
 - `hole.vpn_server(tun_split, udp_dyn_mux [, filter])` -> `VpnServer`
@@ -71,6 +72,12 @@ Broadcast / Tee `1 -> N` node (`isolate_secondary_errors` defaults to `true`).
 - `fan_out:remove_target(port_id)`
 - `fan_out:name()` -> `string`
 
+#### `hole.fec_session([opts])` / `hole.fec_encode_node(...)` / `hole.fec_decode_node(...)`
+Stateful Cauchy GF(256) RS Forward Error Correction session and `PipelineGraph` nodes:
+- `hole.fec_session([opts])` -> `FecSession` (`session:stats()` returns structured encoder/decoder/RTT/loss counters; `opts` configures `timeout_ms`, `overhead`, `max_overhead`, `algo`, `interleave_depth`, `reorder_hold_ms`, `loss_deadband`, `mtu`, `max_batch`, `ping_interval_ms`, etc.).
+- `hole.fec_encode_node(name, session [, output_node])` -> `FecEncodeNode` (`:set_output(node)`, `:stats()`, `:name()`).
+- `hole.fec_decode_node(name, session [, output_node])` -> `FecDecodeNode` (`:set_output(node)`, `:stats()`, `:name()`).
+
 ### 2. High-Level Helpers (`init.lua`)
 
 #### `hole.chain(filter, target [, opts])` -> `PipelineNode`
@@ -79,6 +86,9 @@ Wraps `target` with `hole.filter_node` if `filter` is non-nil; otherwise returns
 #### `graph:connect(a, b [, opts])` -> `{ a = EndpointNode, b = EndpointNode, detach = function() }`
 Creates a bidirectional link between two endpoints (or existing `EndpointNode`s). When `opts.filter` is provided, it is applied on both `a -> b` and `b -> a`.
 - `opts`: `{ filter = Filter, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
+
+#### `graph:connect_fec(inner, outer, session_or_opts [, opts])` -> `{ inner, outer, encode, decode, session, stats = fn, detach = fn }`
+Wires a bidirectional FEC-protected link (`inner -> fec_encode -> [filters] -> outer` and `outer -> [reverse filters] -> fec_decode -> inner`) and attaches all endpoint and FEC timer workers atomically with rollback on error.
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`
 Attaches a unidirectional path `src -> [filter] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.
