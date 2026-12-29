@@ -1,4 +1,7 @@
 #include "EndpointUdpMux.hpp"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "UdpBatchRecv.hpp"
 #include <algorithm>
@@ -11,6 +14,11 @@
 #include <memory>
 #include <optional>
 #include <utility>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/socket.h>
+#endif
 
 #include <boost/asio/buffer.hpp>
 #include <boost/lexical_cast.hpp>
@@ -32,16 +40,52 @@ UdpMux::UdpMux(boost::asio::any_io_executor executor) : _Socket(executor), _Loca
 UdpMux::UdpMux(boost::asio::any_io_executor executor, boost::asio::ip::udp::endpoint bind)
     : _Socket(executor), _Local(bind) {}
 
-UdpMux::~UdpMux() { assert(_Channels.empty()); }
+void UdpMux::AdoptSocketFd(int fd) noexcept {
+#ifndef _WIN32
+  if (_AdoptedFd >= 0 && _AdoptedFd != fd) {
+    ::close(_AdoptedFd);
+  }
+#endif
+  _AdoptedFd = fd;
+}
+
+UdpMux::~UdpMux() { assert(_Channels.empty());
+#ifndef _WIN32
+  if (_AdoptedFd >= 0) { ::close(_AdoptedFd); }
+#endif
+}
 
 auto UdpMux::GetName() const -> std::string { return "UdpMux:" + boost::lexical_cast<std::string>(_Local); }
 
 auto UdpMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   ErrorCode ec;
   try {
-    _Socket.open(boost::asio::ip::udp::v6());
-    _Socket.set_option(boost::asio::ip::v6_only(false));
-    _Socket.bind(_Local);
+    if (_AdoptedFd >= 0) {
+      const int fd = std::exchange(_AdoptedFd, -1);
+      boost::system::error_code assignEc;
+      _Socket.assign(boost::asio::ip::udp::v6(), fd, assignEc);
+      if (assignEc) {
+#ifndef _WIN32
+        ::close(fd);
+#endif
+        throw boost::system::system_error(assignEc, "socket assign");
+      }
+      _Local = _Socket.local_endpoint();
+    } else {
+      _Socket.open(boost::asio::ip::udp::v6());
+      _Socket.set_option(boost::asio::ip::v6_only(false));
+      if (_ReusePort) {
+#ifdef SO_REUSEPORT
+        int reuseVal = 1;
+        if (::setsockopt(_Socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuseVal, sizeof(reuseVal)) < 0) {
+          throw std::system_error(errno, std::system_category(), "setsockopt(SO_REUSEPORT)");
+        }
+#else
+        throw std::system_error(std::make_error_code(std::errc::operation_not_supported), "SO_REUSEPORT unsupported");
+#endif
+      }
+      _Socket.bind(_Local);
+    }
     BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") bound at " << _Socket.local_endpoint();
   } catch (const boost::system::system_error& e) {
     BOOST_LOG_TRIVIAL(info) << "UdpMux(" << this << ") start failed: " << e.what();

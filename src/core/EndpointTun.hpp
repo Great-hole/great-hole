@@ -17,6 +17,7 @@ public:
   struct Options {
     // std::nullopt keeps the system default TUN send buffer (no TUNSETSNDBUF ioctl).
     std::optional<int> SendBufferBytes;
+    bool MultiQueue = false;
   };
 
   Tun(boost::asio::any_io_executor executor, std::string const& name);
@@ -26,6 +27,9 @@ public:
 
   void SetSendBufferBytes(std::optional<int> bytes) noexcept { _SendBufferBytes = bytes; }
   [[nodiscard]] auto GetSendBufferBytes() const noexcept -> std::optional<int> { return _SendBufferBytes; }
+  void SetMultiQueue(bool enable) noexcept { _MultiQueue = enable; }
+  [[nodiscard]] auto IsMultiQueue() const noexcept -> bool { return _MultiQueue; }
+  [[nodiscard]] auto AttachSteeringBpfFd(int bpfProgFd) -> ErrorCode;
 
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto ReadBatch(std::span<Packet> packets, std::size_t& packetsRead, Cancel& cancel)
@@ -41,6 +45,7 @@ private:
   boost::asio::posix::stream_descriptor _TunFileDescriptor;
   const std::string _Name;
   std::optional<int> _SendBufferBytes;
+  bool _MultiQueue = false;
 };
 
 } // namespace gh

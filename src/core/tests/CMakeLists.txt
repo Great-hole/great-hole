@@ -50,6 +50,12 @@ target_link_options(tun_split_ip_test PRIVATE -fsanitize=address)
 gtest_discover_tests(tun_split_ip_test)
 endif()
 
+add_executable(multi_queue_worker_test TestMultiQueueWorker.cpp)
+target_link_libraries(multi_queue_worker_test PRIVATE great-hole-core-asan GTest::gtest_main)
+target_compile_options(multi_queue_worker_test PRIVATE -fsanitize=address)
+target_link_options(multi_queue_worker_test PRIVATE -fsanitize=address)
+gtest_discover_tests(multi_queue_worker_test)
+
 add_executable(packet_builder_test TestPacketBuilder.cpp)
 target_link_libraries(packet_builder_test PRIVATE great-hole-core-asan GTest::gtest_main)
 target_compile_options(packet_builder_test PRIVATE -fsanitize=address)

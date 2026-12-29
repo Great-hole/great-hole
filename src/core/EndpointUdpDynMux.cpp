@@ -1,6 +1,10 @@
+#include <limits>
 #include "EndpointUdpDynMux.hpp"
 #include "UdpBatchRecv.hpp"
 #include "UdpBatchSend.hpp"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -507,17 +511,53 @@ UdpDynMux::UdpDynMux(boost::asio::any_io_executor executor, boost::asio::ip::udp
   _Prng.seed(randomDevice());
 }
 
-UdpDynMux::~UdpDynMux() { assert(_Channels.empty()); }
+void UdpDynMux::AdoptSocketFd(int fd) noexcept {
+#ifndef _WIN32
+  if (_AdoptedFd >= 0 && _AdoptedFd != fd) {
+    ::close(_AdoptedFd);
+  }
+#endif
+  _AdoptedFd = fd;
+}
+
+UdpDynMux::~UdpDynMux() { assert(_Channels.empty());
+#ifndef _WIN32
+  if (_AdoptedFd >= 0) { ::close(_AdoptedFd); }
+#endif
+}
 
 auto UdpDynMux::GetName() const -> std::string { return "UdpDynMux:" + boost::lexical_cast<std::string>(_Local); }
 
 auto UdpDynMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   ErrorCode err;
   try {
-    _Socket.open(boost::asio::ip::udp::v6());
-    _Socket.set_option(boost::asio::ip::v6_only(false));
-    _Socket.bind(_Local);
-    _Local = _Socket.local_endpoint();
+    if (_AdoptedFd >= 0) {
+      const int fd = std::exchange(_AdoptedFd, -1);
+      boost::system::error_code assignEc;
+      _Socket.assign(boost::asio::ip::udp::v6(), fd, assignEc);
+      if (assignEc) {
+#ifndef _WIN32
+        ::close(fd);
+#endif
+        throw boost::system::system_error(assignEc, "socket assign");
+      }
+      _Local = _Socket.local_endpoint();
+    } else {
+      _Socket.open(boost::asio::ip::udp::v6());
+      _Socket.set_option(boost::asio::ip::v6_only(false));
+      if (_ReusePort) {
+#ifdef SO_REUSEPORT
+        int reuseVal = 1;
+        if (::setsockopt(_Socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuseVal, sizeof(reuseVal)) < 0) {
+          throw std::system_error(errno, std::system_category(), "setsockopt(SO_REUSEPORT)");
+        }
+#else
+        throw std::system_error(std::make_error_code(std::errc::operation_not_supported), "SO_REUSEPORT unsupported");
+#endif
+      }
+      _Socket.bind(_Local);
+      _Local = _Socket.local_endpoint();
+    }
     BOOST_LOG_TRIVIAL(info) << GetName() << " bound at " << _Local;
   } catch (const boost::system::system_error& e) {
     BOOST_LOG_TRIVIAL(info) << GetName() << " start failed: " << e.what();
@@ -857,7 +897,40 @@ auto UdpDynMux::SendControlInvalidAddress(const boost::asio::ip::udp::endpoint& 
   co_await _Socket.async_send_to(boost::asio::buffer(*buf), peer, Omni::Fiber::AsioUseFiber);
 }
 
+void UdpDynMux::SetRxIdSharding(uint32_t workerIndex, uint32_t workerCount) {
+  if (workerCount == 0U || workerCount > std::numeric_limits<uint16_t>::max() || workerIndex >= workerCount) {
+    throw std::invalid_argument(
+        "UdpDynMux::SetRxIdSharding: require 1 <= workerCount <= 65535 and workerIndex < workerCount");
+  }
+  if (_ReadLoopFiber != nullptr || !_Channels.empty()) {
+    throw std::logic_error("UdpDynMux::SetRxIdSharding: must be called before Start() and with no active channels");
+  }
+  _RxIdShardIndex = workerIndex;
+  _RxIdShardCount = workerCount;
+}
+
 auto UdpDynMux::AllocateUniqueRxId() -> uint16_t {
+  if (_RxIdShardCount > 1U) {
+    const uint32_t maxSlots = (65535U - _RxIdShardIndex) / _RxIdShardCount + 1U;
+    std::uniform_int_distribution<uint32_t> dist(0U, maxSlots - 1U);
+    for (uint32_t attempt = 0; attempt < 256U; ++attempt) {
+      const uint32_t val = _RxIdShardIndex + dist(_Prng) * _RxIdShardCount;
+      if (val >= 1U && val <= 65535U) {
+        const auto candidate = static_cast<uint16_t>(val);
+        if (!_RxIdToChannel.contains(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    for (uint32_t val = (_RxIdShardIndex == 0U ? _RxIdShardCount : _RxIdShardIndex); val <= 65535U;
+         val += _RxIdShardCount) {
+      const auto candidate = static_cast<uint16_t>(val);
+      if (!_RxIdToChannel.contains(candidate)) {
+        return candidate;
+      }
+    }
+    throw std::runtime_error("UdpDynMux::AllocateUniqueRxId: exhausted sharded rxId space");
+  }
   std::uniform_int_distribution<uint16_t> dist(1, 65535);
   while (true) {
     uint16_t candidate = dist(_Prng);

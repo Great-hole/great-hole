@@ -1,5 +1,8 @@
 #include "EndpointUdp.hpp"
 #include <algorithm>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <cassert>
 #include <expected>
@@ -32,16 +35,52 @@ namespace gh {
 Udp::Udp(boost::asio::any_io_executor executor) : _Socket(executor), _Local(boost::asio::ip::udp::v6(), 0) {}
 Udp::Udp(boost::asio::any_io_executor executor, boost::asio::ip::udp::endpoint bind)
     : _Socket(executor), _Local(bind) {}
-Udp::~Udp() { assert(_Channels.empty()); }
+void Udp::AdoptSocketFd(int fd) noexcept {
+#ifndef _WIN32
+  if (_AdoptedFd >= 0 && _AdoptedFd != fd) {
+    ::close(_AdoptedFd);
+  }
+#endif
+  _AdoptedFd = fd;
+}
+
+Udp::~Udp() { assert(_Channels.empty());
+#ifndef _WIN32
+  if (_AdoptedFd >= 0) { ::close(_AdoptedFd); }
+#endif
+}
 
 auto Udp::GetName() const -> std::string { return "Udp:" + boost::lexical_cast<std::string>(_Local); }
 
 auto Udp::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   ErrorCode err;
   try {
-    _Socket.open(boost::asio::ip::udp::v6());
-    _Socket.set_option(boost::asio::ip::v6_only(false));
-    _Socket.bind(_Local);
+    if (_AdoptedFd >= 0) {
+      const int fd = std::exchange(_AdoptedFd, -1);
+      boost::system::error_code assignEc;
+      _Socket.assign(boost::asio::ip::udp::v6(), fd, assignEc);
+      if (assignEc) {
+#ifndef _WIN32
+        ::close(fd);
+#endif
+        throw boost::system::system_error(assignEc, "socket assign");
+      }
+      _Local = _Socket.local_endpoint();
+    } else {
+      _Socket.open(boost::asio::ip::udp::v6());
+      _Socket.set_option(boost::asio::ip::v6_only(false));
+      if (_ReusePort) {
+#ifdef SO_REUSEPORT
+        int reuseVal = 1;
+        if (::setsockopt(_Socket.native_handle(), SOL_SOCKET, SO_REUSEPORT, &reuseVal, sizeof(reuseVal)) < 0) {
+          throw std::system_error(errno, std::system_category(), "setsockopt(SO_REUSEPORT)");
+        }
+#else
+        throw std::system_error(std::make_error_code(std::errc::operation_not_supported), "SO_REUSEPORT unsupported");
+#endif
+      }
+      _Socket.bind(_Local);
+    }
     BOOST_LOG_TRIVIAL(info) << "udp(" << this << ") bound at " << _Socket.local_endpoint();
   } catch (const boost::system::system_error& e) {
     BOOST_LOG_TRIVIAL(info) << "udp(" << this << ") start failed: " << e.what();

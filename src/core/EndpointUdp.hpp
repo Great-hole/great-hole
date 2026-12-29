@@ -49,6 +49,9 @@ public:
            !_ReadHeadroom.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
     }
   }
+  void SetReusePort(bool enable) noexcept { _ReusePort = enable; }
+  [[nodiscard]] auto IsReusePort() const noexcept -> bool { return _ReusePort; }
+  void AdoptSocketFd(int fd) noexcept;
 
 protected:
   auto GetName() const -> std::string override;
@@ -64,6 +67,8 @@ private:
   std::map<boost::asio::ip::udp::endpoint, std::shared_ptr<UdpChannel>> _Channels;
   std::atomic<std::size_t> _ReadHeadroom{0};
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  bool _ReusePort = false;
+  int _AdoptedFd = -1;
 };
 
 class Udp::UdpChannel : public Endpoint {

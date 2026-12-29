@@ -36,7 +36,8 @@ public:
   auto GetProtocol() -> Protocol override { return Protocol::Udp; }
 
   auto CreateChannel(uint8_t id) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
-  auto CreateChannel(uint8_t id, std::shared_ptr<ResolverEndpoint> peer) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
+  auto CreateChannel(uint8_t id, std::shared_ptr<ResolverEndpoint> peer)
+      -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
   auto RemoveChannel(uint8_t id) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(uint8_t id, Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
@@ -46,6 +47,9 @@ public:
            !_ReadHeadroom.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
     }
   }
+  void SetReusePort(bool enable) noexcept { _ReusePort = enable; }
+  [[nodiscard]] auto IsReusePort() const noexcept -> bool { return _ReusePort; }
+  void AdoptSocketFd(int fd) noexcept;
 
 protected:
   auto GetName() const -> std::string override;
@@ -61,6 +65,8 @@ private:
   std::map<uint8_t, std::shared_ptr<Channel>> _Channels;
   std::atomic<std::size_t> _ReadHeadroom{0};
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  bool _ReusePort = false;
+  int _AdoptedFd = -1;
 };
 
 class UdpMux::Channel : public Endpoint {

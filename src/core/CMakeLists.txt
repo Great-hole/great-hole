@@ -49,6 +49,8 @@ foreach(suffix "" "-asan")
     )
   endif()
 
+  list(APPEND core_sources CrossThreadDispatch.cpp MultiQueueWorker.cpp UdpMultiQueue.cpp)
+
   add_library(${target_core} STATIC ${core_sources})
 
   target_include_directories(${target_core} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

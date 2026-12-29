@@ -21,13 +21,15 @@ namespace gh {
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name) : Tun(executor, name, Options{}) {}
 
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name, Options options)
-    : _TunFileDescriptor(executor), _Name(name), _SendBufferBytes(options.SendBufferBytes) {}
+    : _TunFileDescriptor(executor), _Name(name), _SendBufferBytes(options.SendBufferBytes),
+      _MultiQueue(options.MultiQueue) {}
 
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name, int tunFd)
     : Tun(executor, name, tunFd, Options{}) {}
 
 Tun::Tun(boost::asio::any_io_executor executor, std::string const& name, int tunFd, Options options)
-    : _TunFileDescriptor(executor), _Name(name), _SendBufferBytes(options.SendBufferBytes) {
+    : _TunFileDescriptor(executor), _Name(name), _SendBufferBytes(options.SendBufferBytes),
+      _MultiQueue(options.MultiQueue) {
   if (_SendBufferBytes.has_value() && *_SendBufferBytes > 0) {
     int sndBuf = *_SendBufferBytes;
     // Best-effort tuning; do not fail if restricted by container/platform capabilities.
@@ -57,7 +59,7 @@ auto Tun::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   struct ifreq ifr{};
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
   std::strncpy(ifr.ifr_name, _Name.c_str(), IFNAMSIZ - 1);
-  ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+  ifr.ifr_flags = static_cast<int16_t>(IFF_TUN | IFF_NO_PI | (_MultiQueue ? IFF_MULTI_QUEUE : 0));
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
   if (::ioctl(tunFd, TUNSETIFF, static_cast<void*>(&ifr)) < 0) {
     const int savedErrno = errno;
@@ -75,6 +77,22 @@ auto Tun::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   _TunFileDescriptor.assign(tunFd);
   _TunFileDescriptor.non_blocking(true);
   co_return ErrorCode{};
+}
+
+auto Tun::AttachSteeringBpfFd(int bpfProgFd) -> ErrorCode {
+  if (!_TunFileDescriptor.is_open()) {
+    return std::make_error_code(std::errc::bad_file_descriptor);
+  }
+#ifdef TUNSETSTEERINGEBPF
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  if (::ioctl(_TunFileDescriptor.native_handle(), TUNSETSTEERINGEBPF, &bpfProgFd) < 0) {
+    return ErrorCode(errno, std::system_category());
+  }
+  return ErrorCode{};
+#else
+  (void)bpfProgFd;
+  return std::make_error_code(std::errc::operation_not_supported);
+#endif
 }
 
 auto Tun::DoGracefulStop() -> Omni::Fiber::Coroutine<ErrorCode> {

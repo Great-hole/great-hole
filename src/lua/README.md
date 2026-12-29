@@ -8,15 +8,19 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 
 ### Lifecycle
 - `hole.wait_for_exit()`: Yields until the process receives a stop signal (e.g. `SIGINT` / `SIGTERM`).
+- `hole.worker_id` / `hole.worker_count`: 1-based queue index and total worker count when launched with `great-hole --workers N` (`-w N`, `0` = auto hardware concurrency).
+- `hole.derive_worker_psk(master_psk [, worker_id [, out_len]])` -> `string`: Derives a deterministic per-worker sub-PSK for multi-queue FEC/channel sharding.
+- `hole.stable_hash(data [, seed])` -> `integer`: Deterministic SipHash-2-4 hash (two's-complement signed 64-bit Lua integer; may be negative when bit 63 is set, bit-preserving for `hole.jump_hash`).
+- `hole.jump_hash(key, buckets)` -> `integer`: Jump Consistent Hash bucket in `[0, buckets)`.
 
 ### Endpoints & Transports
-- `hole.tun(name [, { send_buffer_bytes = int }])` -> `Tun` (`:start()`, `:stop()`, usable as an `Endpoint`; omit or pass `nil` to keep the system default)
+- `hole.tun(name [, { send_buffer_bytes = int, multi_queue = bool }])` -> `Tun` (`:start()`, `:stop()`, usable as an `Endpoint`; omit `send_buffer_bytes` or pass `nil` to keep the system default)
 - `hole.tun_split_ip(name)` -> `TunSplitIp` (`:start()`, `:stop()`, `:create_channel(ips)`, `:remove_channel(ch)`)
-- `hole.udp([port])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
+- `hole.udp([port [, { reuse_port = bool }]])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
 - `hole.udp_mux_server([port])` -> `UdpMux` (`:start()`, `:stop()`, `:create_channel(id [, endpoint | host, port])`)
 - `hole.tcp_pool([port [, opts]] | [opts])` -> `TcpPool` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
 - `hole.fake_tcp([carrier_ep,] [opts])` -> `FakeTcp` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
-- `hole.udp_dyn_mux([port])` -> `UdpDynMux` (`:start()`, `:stop()`, `:create_channel(psk16 [, endpoint | host, port])`, `:remove_channel(ch)`, `:set_channel_notification(notif)`)
+- `hole.udp_dyn_mux([port [, { reuse_port = bool }]])` -> `UdpDynMux` (`:start()`, `:stop()`, `:create_channel(psk16 [, endpoint | host, port])`, `:remove_channel(ch)`, `:set_channel_notification(notif)`, `:set_rx_id_sharding(worker_index, worker_count)`)
 
 ### Filters
 - `hole.filter_xor(key)` -> `Filter` (non-empty XOR key; `FilterXor` throws on empty key, Lua requires at least 32 bytes).

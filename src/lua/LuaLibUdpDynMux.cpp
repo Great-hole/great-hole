@@ -1,3 +1,4 @@
+#include <limits>
 #include "LuaLibCommon.hpp"
 
 #include <algorithm>
@@ -17,7 +18,7 @@ namespace gh {
 
 namespace {
 struct LuaChannelTarget : public UdpDynMux::ChannelNotificationTarget {};
-LuaChannelTarget s_LuaChannelTarget;
+thread_local LuaChannelTarget s_LuaChannelTarget;
 } // namespace
 
 static void UdpDynMuxCreateChannel(lua_State* L) {
@@ -111,11 +112,24 @@ static void UdpDynMuxRemoveChannel(lua_State* L) {
   });
 }
 
+static auto UdpDynMuxSetRxIdSharding(lua_State* L) -> int {
+  auto& udp = *LuaUdpDynMux::Get(L, 1);
+  const auto workerIdx = SafeCheckInteger(L, 2);
+  const auto workerCnt = SafeCheckInteger(L, 3);
+  if (workerIdx < 0 || workerCnt <= 0 || workerCnt > std::numeric_limits<uint16_t>::max() ||
+      workerIdx >= workerCnt) {
+    throw std::runtime_error("set_rx_id_sharding: require 0 <= worker_index < worker_count <= 65535");
+  }
+  udp->SetRxIdSharding(static_cast<uint32_t>(workerIdx), static_cast<uint32_t>(workerCnt));
+  return 0;
+}
+
 static const struct luaL_Reg kUdpDynMuxMetatable[] = {
     {"__gc", SafeCall<LuaUdpDynMux::Gc>},
     {"create_channel", SafeYield<UdpDynMuxCreateChannel>},
     {"remove_channel", SafeYield<UdpDynMuxRemoveChannel>},
     {"set_channel_notification", SafeCall<UdpDynMuxSetChannelNotification>},
+    {"set_rx_id_sharding", SafeCall<UdpDynMuxSetRxIdSharding>},
     {"start", SafeYield<UdpDynMuxStart>},
     {"stop", SafeYield<UdpDynMuxStop>},
     {nullptr, nullptr}};
@@ -123,20 +137,39 @@ static const struct luaL_Reg kUdpDynMuxMetatable[] = {
 static auto UdpDynMuxNew(lua_State* L) -> int {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
   std::optional<int> port;
+  bool reusePort = false;
 
-  auto top = lua_gettop(L);
-  if (top == 1) {
-    port = static_cast<int>(SafeCheckNumber(L, 1));
-  } else if (top > 1) {
+  const int top = lua_gettop(L);
+  if (top == 1 && lua_istable(L, 1)) {
+    lua_getfield(L, 1, "reuse_port");
+    if (!lua_isnil(L, -1)) {
+      reusePort = (lua_toboolean(L, -1) != 0);
+    }
+    lua_pop(L, 1);
+  } else if (top >= 1 && top <= 2) {
+    if (!lua_isnil(L, 1)) {
+      port = static_cast<int>(SafeCheckInteger(L, 1));
+    }
+    if (top == 2 && !lua_isnil(L, 2)) {
+      SafeCheckType(L, 2, LUA_TTABLE);
+      lua_getfield(L, 2, "reuse_port");
+      if (!lua_isnil(L, -1)) {
+        reusePort = (lua_toboolean(L, -1) != 0);
+      }
+      lua_pop(L, 1);
+    }
+  } else if (top > 2) {
     throw std::runtime_error("udp_dyn_mux: too many arguments");
   }
 
+  std::shared_ptr<UdpDynMux>* created = nullptr;
   if (port.has_value()) {
     auto bind = boost::asio::ip::udp::endpoint(boost::asio::ip::udp::v6(), *port);
-    LuaUdpDynMux::MakeShared(L, interface.GetExecutor(), bind);
+    created = LuaUdpDynMux::MakeShared(L, interface.GetExecutor(), bind);
   } else {
-    LuaUdpDynMux::MakeShared(L, interface.GetExecutor());
+    created = LuaUdpDynMux::MakeShared(L, interface.GetExecutor());
   }
+  (*created)->SetReusePort(reusePort);
 
   luaL_getmetatable(L, LuaUdpDynMux::GetTypeTag());
   lua_setmetatable(L, -2);

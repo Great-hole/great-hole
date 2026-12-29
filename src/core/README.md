@@ -6,7 +6,7 @@ The `core` module provides the foundational building blocks for the GreatHole VP
 
 ### 1. Endpoints (`Endpoint.hpp`)
 Endpoints abstract data sources and sinks. They represent network interfaces, sockets, or protocols that can read and write packets.
-- **`EndpointTun`**: Integrates with Linux/Android virtual TUN devices (`Tun::Options` supports optional `TUNSETSNDBUF` via `std::optional<int>`, defaulting to `std::nullopt` / system default, with a loop-complete `Write`).
+- **`EndpointTun`**: Support for Linux/Android virtual TUN devices (`Tun::Options` supports optional `TUNSETSNDBUF`—defaulting to system default when unset—with loop-complete `Write`, plus optional `IFF_MULTI_QUEUE` for share-nothing multi-worker sharding).
 - **`EndpointTunSplitIp`**: Routes traffic between a virtual TUN device and multiple channels based on destination IP address routing rules.
 - **`EndpointUdp`**: Standard UDP socket endpoint.
 - **`EndpointUdpMux`**: A static multiplexed UDP endpoint supporting multiple virtual channels over a single UDP socket.
@@ -99,3 +99,7 @@ co_await graph->Start();
 co_await graph->AttachEndpoint(tunNode, udpNode->GetOutputSink());
 co_await graph->AttachEndpoint(udpNode, tunNode->GetOutputSink());
 ```
+
+### Share-Nothing Multi-Queue Sharding (`MultiQueueWorker.hpp`)
+- **`MultiQueueRunner`**: Spawns `N` isolated OS threads, each owning an independent `boost::asio::io_context` and `Omni::Fiber::Manager` (zero cross-thread packet hops or locks, paired with Linux TUN `IFF_MULTI_QUEUE` and UDP/`UdpDynMux` `SO_REUSEPORT`).
+- **`DeriveWorkerSubkey`**: Deterministic SHA-256 HMAC counter KDF deriving per-worker subkeys from a master PSK so RS(256) FEC blocks remain strictly queue-aligned across workers.

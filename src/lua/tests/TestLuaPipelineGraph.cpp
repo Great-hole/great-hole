@@ -239,6 +239,23 @@ TEST(LuaPipelineGraphTest, TransportCipherValidationNilOptionalsAndConnectOneWay
   )lua");
 }
 
+TEST(LuaPipelineGraphTest, UdpAndUdpDynMuxAcceptNilPortWithOptions) {
+  RunLuaTestScript(R"lua(
+    local u1 = hole.udp(nil)
+    local u2 = hole.udp(nil, { reuse_port = true })
+    local d1 = hole.udp_dyn_mux(nil)
+    local d2 = hole.udp_dyn_mux(nil, { reuse_port = true })
+    u1:start()
+    u2:start()
+    d1:start()
+    d2:start()
+    u1:stop()
+    u2:stop()
+    d1:stop()
+    d2:stop()
+  )lua");
+}
+
 
 TEST(LuaPipelineGraphTest, ConnectFecSharesStatsWorkerAndSkipsWatchOnFailure) {
   RunLuaTestScript(R"lua(
@@ -346,5 +363,27 @@ TEST(LuaPipelineGraphTest, ConnectFecBatchModeWithAndWithoutAeadFilterAndWrapper
 
     g:stop()
     u4:stop(); u3:stop(); u2:stop(); u1:stop()
+  )lua");
+}
+
+TEST(LuaPipelineGraphTest, StableHashJumpHashAndUdpDynMuxRxIdSharding) {
+  RunLuaTestScript(R"lua(
+    local h1 = hole.stable_hash("flow-key-1")
+    local h2 = hole.stable_hash("flow-key-1")
+    local h3 = hole.stable_hash("flow-key-2")
+    assert(type(h1) == "number" and h1 == h2 and h1 ~= h3)
+    local b = hole.jump_hash(h1, 4)
+    assert(type(b) == "number" and b >= 0 and b < 4)
+    assert(not pcall(hole.jump_hash, h1, 0))
+    assert(not pcall(hole.jump_hash, h1, -1))
+    assert(not pcall(hole.jump_hash, h1, 4294967296))
+
+    local d = hole.udp_dyn_mux(nil, { reuse_port = true })
+    d:set_rx_id_sharding(2, 4)
+    assert(not pcall(function() d:set_rx_id_sharding(4, 4) end))
+    assert(not pcall(function() d:set_rx_id_sharding(0, 65536) end))
+    assert(not pcall(function() d:set_rx_id_sharding(1, 4294967300) end))
+    d:start()
+    d:stop()
   )lua");
 }
