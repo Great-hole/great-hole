@@ -10,6 +10,7 @@
 #include "LuaInterface.hpp"
 
 #include "EndpointUdpDynMux.hpp"
+#include "FecConfig.hpp"
 #include "InterfaceCommonTypes.hpp"
 
 namespace gh {
@@ -110,6 +111,10 @@ public:
 class PipelineGraph;
 class PipelineNodeBase;
 template <typename Msg> class PipelineSink;
+class GraphWorkerNode;
+class FecSession;
+class FecEncodeNode;
+class FecDecodeNode;
 class EndpointNode;
 template <typename Msg> class FanInNode;
 template <typename Msg> class FanOutNode;
@@ -117,6 +122,8 @@ class Packet;
 class Endpoint;
 class Tun;
 class Filter;
+class FakeTcp;
+class TcpPool;
 class Udp;
 class UdpMux;
 class EndpointTunSplitIp;
@@ -127,9 +134,14 @@ using LuaEndpointNode = LuaSafeUserData<"Hole.endpoint-node", std::shared_ptr<En
 using LuaPipelineNode = LuaSafeUserData<"Hole.pipeline-node", std::shared_ptr<PipelineSink<Packet>>>;
 using LuaFanInNode = LuaSafeUserData<"Hole.fan-in", std::shared_ptr<FanInNode<Packet>>>;
 using LuaFanOutNode = LuaSafeUserData<"Hole.fan-out", std::shared_ptr<FanOutNode<Packet>>>;
+using LuaFecSession = LuaSafeUserData<"Hole.fec-session", std::shared_ptr<FecSession>>;
+using LuaFecEncodeNode = LuaSafeUserData<"Hole.fec-encode-node", std::shared_ptr<FecEncodeNode>>;
+using LuaFecDecodeNode = LuaSafeUserData<"Hole.fec-decode-node", std::shared_ptr<FecDecodeNode>>;
 using LuaEndpoint = LuaSafeUserData<"Hole.endpoint", std::shared_ptr<Endpoint>>;
 using LuaTun = LuaSafeUserData<"Hole.tun", std::shared_ptr<Tun>>;
 using LuaFilter = LuaSafeUserData<"Hole.filter", std::shared_ptr<Filter>>;
+using LuaFakeTcp = LuaSafeUserData<"Hole.fake-tcp", std::shared_ptr<FakeTcp>>;
+using LuaTcpPool = LuaSafeUserData<"Hole.tcp-pool", std::shared_ptr<TcpPool>>;
 using LuaUdp = LuaSafeUserData<"Hole.udp", std::shared_ptr<Udp>>;
 using LuaUdpMux = LuaSafeUserData<"Hole.udp-mux-server", std::shared_ptr<UdpMux>>;
 using LuaUdpDynMux = LuaSafeUserData<"Hole.udp-dyn-mux", std::shared_ptr<UdpDynMux>>;
@@ -194,11 +206,16 @@ inline auto GetAddress(const char* str) -> boost::asio::ip::address_v6 {
 
 auto CheckLuaEndpoint(lua_State* L, int index) -> std::shared_ptr<Endpoint>;
 auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSink<Packet>>;
+auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode>;
+auto ParseLuaFecConfig(lua_State* L, int index) -> FecConfig;
 void PushGraphSnapshot(lua_State* L, const Interface::GraphSnapshot& snapshot);
 
+void RegisterFec(lua_State* L, LuaInterface& interface);
 void RegisterFilter(lua_State* L, LuaInterface& interface);
 void RegisterPipelineGraph(lua_State* L, LuaInterface& interface);
 void RegisterEndpoint(lua_State* L, LuaInterface& interface);
+void RegisterFakeTcp(lua_State* L, LuaInterface& interface);
+void RegisterTcpPool(lua_State* L, LuaInterface& interface);
 void RegisterUdp(lua_State* L, LuaInterface& interface);
 void RegisterUdpMux(lua_State* L, LuaInterface& interface);
 void RegisterUdpDynMux(lua_State* L, LuaInterface& interface);

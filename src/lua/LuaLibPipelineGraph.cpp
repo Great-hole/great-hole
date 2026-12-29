@@ -11,6 +11,7 @@
 #include "Endpoint.hpp"
 #include "EndpointNode.hpp"
 #include "ErrorCode.hpp"
+#include "FecNodes.hpp"
 #include "Filter.hpp"
 #include "PipelineGraph.hpp"
 #include "PipelineNode.hpp"
@@ -50,10 +51,29 @@ auto CheckLuaPipelineNode(lua_State* L, int index) -> std::shared_ptr<PipelineSi
   if (auto* fanOut = LuaFanOutNode::TryGet(L, index)) {
     return *fanOut;
   }
+  if (auto* fecEnc = LuaFecEncodeNode::TryGet(L, index)) {
+    return *fecEnc;
+  }
+  if (auto* fecDec = LuaFecDecodeNode::TryGet(L, index)) {
+    return *fecDec;
+  }
   if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
     return (*epNode)->GetOutputSink();
   }
   throw std::runtime_error("expected Packet pipeline node or endpoint node");
+}
+
+auto CheckLuaGraphWorkerNode(lua_State* L, int index) -> std::shared_ptr<GraphWorkerNode> {
+  if (auto* fecEnc = LuaFecEncodeNode::TryGet(L, index)) {
+    return *fecEnc;
+  }
+  if (auto* fecDec = LuaFecDecodeNode::TryGet(L, index)) {
+    return *fecDec;
+  }
+  if (auto* epNode = LuaEndpointNode::TryGet(L, index)) {
+    return *epNode;
+  }
+  throw std::runtime_error("expected graph worker node");
 }
 
 namespace {
@@ -128,6 +148,36 @@ void GraphDetach(lua_State* L) {
   });
 }
 
+void GraphAttachWorker(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto worker = CheckLuaGraphWorkerNode(L, 2);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, worker = std::move(worker)](this auto self, lua_State* /*L*/,
+                                                         int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->AttachWorker(worker);
+    if (err) {
+      throw std::system_error(err, "graph attach_worker error");
+    }
+    co_return 0;
+  });
+}
+
+void GraphDetachWorker(lua_State* L) {
+  auto& graph = *LuaPipelineGraph::Get(L, 1);
+  auto worker = CheckLuaGraphWorkerNode(L, 2);
+  auto& interface = *static_cast<LuaInterface*>(lua_touserdata(L, lua_upvalueindex(1)));
+
+  interface.Schedule([graph, worker = std::move(worker)](this auto self, lua_State* /*L*/,
+                                                         int /*nres*/) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await graph->DetachWorker(worker);
+    if (err) {
+      throw std::system_error(err, "graph detach_worker error");
+    }
+    co_return 0;
+  });
+}
+
 void GraphReplaceEndpoint(lua_State* L) {
   auto& graph = *LuaPipelineGraph::Get(L, 1);
   auto& epNode = *LuaEndpointNode::Get(L, 2);
@@ -162,6 +212,8 @@ const auto kGraphMethods = std::to_array<const struct luaL_Reg>({
     {.name = "stop", .func = SafeYield<GraphStop>},
     {.name = "attach", .func = SafeYield<GraphAttach>},
     {.name = "detach", .func = SafeYield<GraphDetach>},
+    {.name = "attach_worker", .func = SafeYield<GraphAttachWorker>},
+    {.name = "detach_worker", .func = SafeYield<GraphDetachWorker>},
     {.name = "replace_endpoint", .func = SafeYield<GraphReplaceEndpoint>},
     {.name = "snapshot", .func = SafeCall<GraphSnapshot>},
     {.name = "name", .func = SafeCall<GraphName>},
@@ -253,7 +305,8 @@ auto FilterNodeNew(lua_State* L) -> int {
     next = CheckLuaPipelineNode(L, 3);
   }
 
-  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), filter, std::move(next));
+  bool reverse = (lua_gettop(L) >= 4 && !lua_isnil(L, 4)) ? (lua_toboolean(L, 4) != 0) : false;
+  LuaPipelineNode::MakeShared<FilterNode>(L, std::move(name), filter, std::move(next), reverse);
   luaL_getmetatable(L, LuaPipelineNode::GetTypeTag());
   lua_setmetatable(L, -2);
   return 1;

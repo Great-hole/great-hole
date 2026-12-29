@@ -16,7 +16,7 @@ function hole.chain(filter, target, opts)
     return target
   end
   local name = opts.name or "filter"
-  return hole.filter_node(name, filter, target)
+  return hole.filter_node(name, filter, target, opts.reverse == true)
 end
 
 local graph_methods = hole._graph_methods
@@ -32,6 +32,7 @@ if graph_methods then
     end
     local target = hole.chain(opts.filter, dst_target, {
       name = opts.filter_name or (src_node:name() .. "->filter"),
+      reverse = opts.reverse,
     })
     self:attach(src_node, target)
     return src_node
@@ -47,6 +48,7 @@ if graph_methods then
     })
     local target_ba = hole.chain(opts.filter, node_a, {
       name = opts.filter_name_ba or (node_b:name() .. "->" .. node_a:name()),
+      reverse = true,
     })
 
     self:attach(node_a, target_ab)
@@ -63,6 +65,81 @@ if graph_methods then
       detach = function()
         graph:detach(node_a)
         graph:detach(node_b)
+      end,
+    }
+  end
+
+  function graph_methods:connect_fec(inner, outer, session_or_cfg, opts)
+    opts = opts or {}
+    local session = session_or_cfg
+    if not hole.is_fec_session(session) then
+      session = hole.fec_session(session_or_cfg)
+    end
+
+    local inner_node = ensure_endpoint_node(inner, opts.name_inner)
+    local outer_node = ensure_endpoint_node(outer, opts.name_outer)
+
+    local enc_target = hole.chain(opts.filter, outer_node, {
+      name = opts.filter_name_out or (inner_node:name() .. "->fec-out-filter"),
+      reverse = false,
+    })
+    local fec_enc = hole.fec_encode_node(
+      opts.encode_name or (inner_node:name() .. "->fec-enc"),
+      session,
+      enc_target
+    )
+
+    local fec_dec = hole.fec_decode_node(
+      opts.decode_name or (outer_node:name() .. "->fec-dec"),
+      session,
+      inner_node
+    )
+    local dec_entry = hole.chain(opts.filter, fec_dec, {
+      name = opts.filter_name_in or (outer_node:name() .. "->fec-in-filter"),
+      reverse = true,
+    })
+
+    local attached_workers = {}
+    local attached_eps = {}
+    local function rollback()
+      for i = #attached_eps, 1, -1 do
+        pcall(self.detach, self, attached_eps[i])
+      end
+      for i = #attached_workers, 1, -1 do
+        pcall(self.detach_worker, self, attached_workers[i])
+      end
+    end
+
+    local ok, err = pcall(function()
+      self:attach_worker(fec_enc)
+      attached_workers[#attached_workers + 1] = fec_enc
+      self:attach_worker(fec_dec)
+      attached_workers[#attached_workers + 1] = fec_dec
+      self:attach(inner_node, fec_enc)
+      attached_eps[#attached_eps + 1] = inner_node
+      self:attach(outer_node, dec_entry)
+      attached_eps[#attached_eps + 1] = outer_node
+    end)
+    if not ok then
+      rollback()
+      error(err, 0)
+    end
+
+    local graph = self
+    return {
+      inner = inner_node,
+      outer = outer_node,
+      encode = fec_enc,
+      decode = fec_dec,
+      session = session,
+      stats = function()
+        return session:stats()
+      end,
+      detach = function()
+        graph:detach(inner_node)
+        graph:detach(outer_node)
+        graph:detach_worker(fec_enc)
+        graph:detach_worker(fec_dec)
       end,
     }
   end

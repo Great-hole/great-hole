@@ -14,16 +14,23 @@ The `src/lua` module provides the standalone Linux CLI executable (`great-hole`)
 - `hole.tun_split_ip(name)` -> `TunSplitIp` (`:start()`, `:stop()`, `:create_channel(ips)`, `:remove_channel(ch)`)
 - `hole.udp([port])` -> `Udp` (`:start()`, `:stop()`, `:create_channel(endpoint | host, port)`)
 - `hole.udp_mux_server([port])` -> `UdpMux` (`:start()`, `:stop()`, `:create_channel(id [, endpoint | host, port])`)
+- `hole.tcp_pool([port [, opts]] | [opts])` -> `TcpPool` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
+- `hole.fake_tcp([carrier_ep,] [opts])` -> `FakeTcp` (`:start()`, `:stop()`, `:create_channel(psk [, endpoint | host, port] [, ch_opts])`, `:stats()`)
 - `hole.udp_dyn_mux([port])` -> `UdpDynMux` (`:start()`, `:stop()`, `:create_channel(psk16 [, endpoint | host, port])`, `:remove_channel(ch)`, `:set_channel_notification(notif)`)
 
 ### Filters
-- `hole.filter_xor(key)` -> `Filter` (XOR key must be at least 32 bytes).
+- `hole.filter_xor(key)` -> `Filter` (non-empty XOR key; `FilterXor` throws on empty key, Lua requires at least 32 bytes).
+- `hole.filter_chacha20_poly1305(key [, opts])` -> `Filter` (RFC 8439 AEAD; `opts`: `{ replay_protection = bool }`). Cloned per peer/session automatically by `VpnServer`/`VpnClient`.
+- `hole.filter_loss(opts)` -> `Filter` (`FilterLossSimulator`, `opts`: `{ pattern = 0..6 | string, rate = float, rate2 = float, burst = int, seed = int, drop_control_frames = bool }`).
 
 ### VPN Server
-- `hole.vpn_server(tun_split, udp_dyn_mux [, filter])` -> `VpnServer`
+- `hole.vpn_server(tun_split, transport [, filter [, fec]])` -> `VpnServer`
+  - `transport`: `UdpDynMux`, `TcpPool`, or `FakeTcp`
+  - `filter` (optional): a single `Filter` userdata or `nil` (e.g. `hole.filter_chacha20_poly1305(key32)`). Cloned per peer automatically via `Filter::Clone()`.
+  - `fec` (optional): `FecSession` userdata or FEC configuration table (`{ overhead = 0.25, algo = "ewma_dynamic", ... }`)
   - `vpn:start()` / `vpn:stop()`
-  - `vpn:register_peer(psk16, { ip1, ip2, ... })`
-  - `vpn:unregister_peer(psk16)`
+  - `vpn:register_peer(psk, { ip1, ip2, ... })` (`psk`: 16..64 bytes)
+  - `vpn:unregister_peer(psk)` (`psk`: 16..64 bytes)
   - `vpn:as_udp_dyn_mux_channel_notification()`
   - `vpn:snapshot()` -> `{ workers = { ... }, edges = { { from = ..., to = ... }, ... } } | nil`
 
@@ -41,6 +48,8 @@ Control-plane owner for worker fibers and DAG routing.
 - `graph:stop()` — Stops all attached endpoint workers and clears read targets.
 - `graph:attach(ep_node, target_node)` — Attaches an `EndpointNode` reader worker forwarding packets into `target_node` (any `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode` (auto-resolved to its output sink), or `nil`).
 - `graph:detach(ep_node)` — Detaches and joins the `EndpointNode` worker.
+- `graph:attach_worker(worker)` — Attaches a `GraphWorkerNode` (such as `FecEncodeNode` or `FecDecodeNode`) to the graph.
+- `graph:detach_worker(worker)` — Detaches and joins a `GraphWorkerNode`.
 - `graph:replace_endpoint(ep_node, new_ep)` — Hot-swaps the underlying `Endpoint` of a running `EndpointNode`.
 - `graph:snapshot()` -> `{ workers = { string... }, edges = { { from = string, to = string }... } }`
 - `graph:name()` -> `string`
@@ -53,8 +62,8 @@ Single-caller adapter around an `Endpoint` (no internal mutex or queue).
 - `hole.is_endpoint(value)` -> `boolean`
 - `hole.is_endpoint_node(value)` -> `boolean`
 
-#### `hole.filter_node(name, filter, next_node)` -> `PipelineNode`
-Applies a single `Filter` inline before forwarding to `next_node` (`PipelineSink<Packet>` or `EndpointNode`).
+#### `hole.filter_node(name, filter, next_node [, reverse])` -> `PipelineNode`
+Applies a single `Filter` inline (`Pipe` when `reverse` is `false`/omitted, `PipeReverse` when `reverse` is `true`) before forwarding to `next_node` (`PipelineSink<Packet>` or `EndpointNode`).
 - `node:name()` -> `string`
 
 #### `hole.fan_in(name [, output_node])` -> `FanInNode`
@@ -69,18 +78,29 @@ Broadcast / Tee `1 -> N` node (`isolate_secondary_errors` defaults to `true`).
 - `fan_out:remove_target(port_id)`
 - `fan_out:name()` -> `string`
 
+#### `hole.fec_session([opts])` / `hole.fec_encode_node(...)` / `hole.fec_decode_node(...)`
+Stateful Cauchy GF(256) RS Forward Error Correction session and `PipelineGraph` nodes:
+- `hole.is_fec_session(value)` -> `boolean`
+- `hole.fec_session([opts])` -> `FecSession` (`session:stats()` returns structured encoder/decoder/RTT/loss counters; `opts` configures `timeout_ms`, `overhead`, `max_overhead`, `algo`, `interleave_depth`, `reorder_hold_ms`, `loss_deadband`, `mtu`, `max_batch`, `ping_interval_ms`, etc.).
+- `hole.fec_encode_node(name, session [, output_node])` -> `FecEncodeNode` (`:set_output(node)`, `:stats()`, `:name()`).
+- `hole.fec_decode_node(name, session [, output_node])` -> `FecDecodeNode` (`:set_output(node)`, `:stats()`, `:name()`).
+
 ### 2. High-Level Helpers (`init.lua`)
 
 #### `hole.chain(filter, target [, opts])` -> `PipelineNode`
-Wraps `target` with `hole.filter_node` if `filter` is non-nil; otherwise returns `target` (or `target:sink()` if `target` is an `EndpointNode`). `opts` supports `{ name = string }`.
+Wraps `target` with `hole.filter_node` if `filter` is non-nil; otherwise returns `target` (or `target:sink()` if `target` is an `EndpointNode`). `opts` supports `{ name = string, reverse = boolean }`.
 
 #### `graph:connect(a, b [, opts])` -> `{ a = EndpointNode, b = EndpointNode, detach = function() }`
-Creates a bidirectional link between two endpoints (or existing `EndpointNode`s). When `opts.filter` is provided, it is applied on both `a -> b` and `b -> a`.
+Creates a bidirectional link between two endpoints (or existing `EndpointNode`s). When `opts.filter` is provided, it is applied forward (`reverse = false`) on `a -> b` and reverse (`reverse = true`) on `b -> a`.
 - `opts`: `{ filter = Filter, name_a = string, name_b = string, filter_name_ab = string, filter_name_ba = string }`
+
+#### `graph:connect_fec(inner, outer, session_or_opts [, opts])` -> `{ inner, outer, encode, decode, session, stats = fn, detach = fn }`
+Wires a bidirectional FEC-protected link (`inner -> fec_encode -> [filter] -> outer` and `outer -> [filter reverse] -> fec_decode -> inner`) and attaches all endpoint and FEC timer workers atomically with rollback on error.
+- `opts`: `{ filter = Filter, name_inner = string, name_outer = string, encode_name = string, decode_name = string, filter_name_out = string, filter_name_in = string }`
 
 #### `graph:connect_one_way(src, dst [, opts])` -> `EndpointNode`
 Attaches a unidirectional path `src -> [filter] -> dst`. `dst` may be a `PipelineNode`, `FanInNode`, `FanOutNode`, `EndpointNode`, raw `Endpoint` (auto-wrapped in an `EndpointNode`), or `nil`.
-- `opts`: `{ filter = Filter, name = string, dst_name = string, filter_name = string }`
+- `opts`: `{ filter = Filter, reverse = boolean, name = string, dst_name = string, filter_name = string }`
 
 ---
 
