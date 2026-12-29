@@ -67,6 +67,12 @@ graph LR
 - **`FanInNode<Msg>` (`Direct` mode)**: Moves write serialization out of `EndpointNode` using a selectable `Omni::Fiber::Mutex` paired with `Omni::Fiber::Select` and `cancel.GetFiberCancelEvent()`. Exposes `Drain()` to wait for any in-flight downstream `Push()` to finish before stopping a replaced endpoint.
 - **`FanOutNode<Msg>` (Broadcast / Tee)**: Snapshots targets before iterating, clones messages via `MessageTraits<Msg>::Clone` (copying `Packet::_Mark` for `Packet`) to `N-1` secondary targets, passes the original message to the primary target, and optionally isolates secondary errors.
 
+### 2.2 Multi-Connection TCP Pool Transport (`EndpointTcpPool`, `TransportAuth`, `MultiConnScheduler`)
+
+- **Zero-Dependency PSK Authentication & Tarpit (`TransportAuth.hpp`, `EndpointTcpPoolProtocol.hpp`)**: Handshakes (`ClientHello` / `ServerAccept`) are framed via `PacketBuilder.hpp` inside `[0x17 0x03 0x03 len]` records and authenticated with pure C++23 RFC 6234 SHA-256 / RFC 2104 HMAC-SHA256, timestamp window checking, random `0..63` B padding, a 512-slot circular `ReplayWindow`, and bounded silent tarpitting of invalid probes.
+- **Flow Pinning & 512-Packet Non-IP Striping (`MultiConnScheduler.hpp`)**: `ClassifyTunnelPacket` validates exact IPv4 `TotalLength` and IPv6 `PayloadLength` so inner TCP (`proto == 6`) pins strictly to a single pool connection (zero intra-flow TCP reordering), inner UDP spills over above `UdpSpillover`, and non-IP/FEC frames rotate across active connections in 512-packet bursts (`NonIpBurstStriper`).
+- **Double-Buffered Single-Writer Coalescing & AQM (`EndpointTcpPool.cpp`)**: Packets coalesce up to 12 KB into `kDataBatch` super-records with double-buffered `TxPending` / `TxInflight` single-writer draining (`::send(..., MSG_DONTWAIT)` fast-path on Linux + Asio `async_write_some` fallback across all platforms), 3-tier AQM tail-drop (`PrioMaxUnsent`, `TcpMaxUnsent`, `UdpMaxUnsent`), `SIOCOUTQNSD` / RTT-spike stall avoidance, and staggered `kGoAway` connection rotation.
+
 ---
 
 ## 3. Dynamic UDP Multiplexing (`EndpointUdpDynMux`)
