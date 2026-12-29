@@ -8,7 +8,7 @@ target_link_libraries(interface_monitor_test PRIVATE
   great-hole-windows-network-asan
   great-hole-windows-utils-asan
   omni-fiber-asan
-  great-hole-core-asan
+  great-hole-core-endpoints-asan
   great-hole-application-asan
   GTest::gtest_main
 )
@@ -26,7 +26,7 @@ target_link_libraries(dns_cache_service_monitor_test PRIVATE
   great-hole-windows-network-asan
   great-hole-windows-utils-asan
   omni-fiber-asan
-  great-hole-core-asan
+  great-hole-core-endpoints-asan
   great-hole-application-asan
   GTest::gtest_main
 )

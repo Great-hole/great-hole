@@ -10,7 +10,7 @@ set_target_properties(fake_windivert PROPERTIES OUTPUT_NAME "WinDivert")
 add_executable(windivert_test TestEndpointWinDivert.cpp FakeWinDivert.cpp)
 target_include_directories(windivert_test PRIVATE "${windivert_SOURCE_DIR}/include")
 target_link_libraries(windivert_test PRIVATE
-  great-hole-core-asan
+  great-hole-core-endpoints-asan
   GTest::gtest_main
 )
 target_compile_options(windivert_test PRIVATE -fsanitize=address)

@@ -17,7 +17,7 @@ foreach(suffix "" "-asan")
   target_link_libraries(${target} PUBLIC
     Boost::log
     omni-fiber${suffix}
-    great-hole-core${suffix}
+    great-hole-core-endpoints${suffix}
     great-hole-application${suffix}
     great-hole-windows-utils${suffix}
     iphlpapi

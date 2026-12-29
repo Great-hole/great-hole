@@ -44,7 +44,8 @@ foreach(suffix "" "-asan")
     PkgConfig::LUA
     omni-fiber${suffix}
     omni-resolver${suffix}
-    great-hole-core${suffix}
+    great-hole-core-endpoints${suffix}
+    great-hole-core-nodes${suffix}
     great-hole-application${suffix}
   )
 

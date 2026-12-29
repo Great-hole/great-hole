@@ -9,7 +9,7 @@ target_link_libraries(windows_routing_mode_test PRIVATE
   Boost::log
   omni-fiber-asan
   omni-dns-asan
-  great-hole-core-asan
+  great-hole-core-endpoints-asan
   great-hole-application-asan
   great-hole-windows-policy-asan
   great-hole-windows-network-asan

@@ -4,24 +4,24 @@ The Windows network redirection implementation provides the Windows-specific net
 
 ## Integration & CMake Usage
 
-This module is integrated directly into the `great-hole-core` static library targets on Windows platforms:
+This module is integrated directly into the `great-hole-core-endpoints` static library targets on Windows platforms:
 
-- `great-hole-core`: The standard release/debug static library.
-- `great-hole-core-asan`: The address-sanitized static library.
+- `great-hole-core-endpoints`: The standard release/debug static library.
+- `great-hole-core-endpoints-asan`: The address-sanitized static library.
 
-To link against this implementation, simply link against `great-hole-core` in your CMake configuration:
+To link against this implementation, simply link against `great-hole-core-endpoints` in your CMake configuration:
 
 ```cmake
 # Standard variant
-target_link_libraries(your-target PRIVATE great-hole-core)
+target_link_libraries(your-target PRIVATE great-hole-core-endpoints)
 
 # ASAN variant
-target_link_libraries(your-target-asan PRIVATE great-hole-core-asan)
+target_link_libraries(your-target-asan PRIVATE great-hole-core-endpoints-asan)
 ```
 
 ## Public API Reference
 
-The primary class exposed by this module is [WinDivert](src/core/windows/WinDivert.hpp).
+The primary class exposed by this module is [EndpointWinDivert](EndpointWinDivert.hpp).
 
 ### `gh::WinDivert`
 

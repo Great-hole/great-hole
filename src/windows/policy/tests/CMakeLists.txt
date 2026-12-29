@@ -9,7 +9,7 @@ add_executable(policy_engine_test
 target_link_libraries(policy_engine_test PRIVATE
   great-hole-windows-policy-asan
   great-hole-application-asan
-  great-hole-core-asan
+  great-hole-core-endpoints-asan
   GTest::gtest
 )
 target_compile_options(policy_engine_test PRIVATE -fsanitize=address)

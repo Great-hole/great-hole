@@ -4,7 +4,7 @@ This document details the internal design and implementation of the Windows pack
 
 ## Architecture Overview
 
-On Windows, virtual TUN/TAP network adapters are complex to install and require administrative installations. Instead of using virtual adapters, the Windows redirection component of `great-hole-core` utilizes the user-mode packet capture framework **WinDivert** to intercept and inject network traffic directly from the kernel network stack.
+On Windows, virtual TUN/TAP network adapters are complex to install and require administrative installations. Instead of using virtual adapters, the Windows redirection component of `great-hole-core-endpoints` utilizes the user-mode packet capture framework **WinDivert** to intercept and inject network traffic directly from the kernel network stack.
 
 ```mermaid
 graph TD
@@ -34,7 +34,7 @@ graph TD
 
 ### `gh::WinDivert`
 
-The primary class [WinDivert](src/core/windows/WinDivert.hpp) implements the virtual `gh::Endpoint` interfaces.
+The primary class [EndpointWinDivert](EndpointWinDivert.hpp) implements the virtual `gh::Endpoint` interfaces.
 
 #### Packet Redirection Filter
 

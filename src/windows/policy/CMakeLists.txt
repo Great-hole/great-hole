@@ -25,7 +25,7 @@ foreach(suffix "" "-asan")
     Boost::log
     omni-fiber${suffix}
     great-hole-interface${suffix}
-    great-hole-core${suffix}
+    great-hole-core-endpoints${suffix}
     great-hole-application${suffix}
     great-hole-windows-utils${suffix}
     great-hole-windows-flow${suffix}

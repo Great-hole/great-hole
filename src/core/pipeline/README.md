@@ -1,4 +1,4 @@
-# GreatHole Pipeline Module (`great-hole-pipeline`)
+# GreatHole Pipeline Module (`great-hole-core-pipeline`)
 
 The `pipeline` module provides a generic, message-type-agnostic directed acyclic graph (DAG) pipeline engine built on `omni-fiber` and `omni-base`. It has no dependency on `Endpoint`, `Packet`, `Filter`, or any networking/OS layer.
 
@@ -25,4 +25,4 @@ The `pipeline` module provides a generic, message-type-agnostic directed acyclic
 
 ## CMake Integration
 
-Link against `great-hole-pipeline` (or `great-hole-pipeline-asan` for ASAN builds). `great-hole-core` links `PUBLIC great-hole-pipeline`.
+Link against `great-hole-core-pipeline` (or `great-hole-core-pipeline-asan` for ASAN builds). `great-hole-core-nodes` links `PUBLIC great-hole-core-pipeline`.

@@ -7,7 +7,8 @@ add_library(great-hole-android STATIC
 
 target_include_directories(great-hole-android PRIVATE
   ${CMAKE_SOURCE_DIR}/src/base
-  ${CMAKE_SOURCE_DIR}/src/core
+  ${CMAKE_SOURCE_DIR}/src/core/endpoints
+  ${CMAKE_SOURCE_DIR}/src/core/nodes
   ${CMAKE_SOURCE_DIR}/src/application
   ${CMAKE_SOURCE_DIR}/src/resolvers
   ${CMAKE_SOURCE_DIR}/libs/omni-fiber
@@ -19,7 +20,7 @@ target_link_libraries(great-hole-android
   PRIVATE
     Boost::log
     great-hole-application
-    great-hole-core
+    great-hole-core-endpoints
     omni-base
     omni-fiber
 )

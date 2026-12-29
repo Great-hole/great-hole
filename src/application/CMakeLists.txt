@@ -32,7 +32,8 @@ foreach(suffix "" "-asan")
     Boost::log
     omni-fiber${suffix}
     great-hole-interface${suffix}
-    great-hole-core${suffix}
+    great-hole-core-endpoints${suffix}
+    great-hole-core-nodes${suffix}
   )
 
   if(suffix STREQUAL "-asan")

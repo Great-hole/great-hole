@@ -6,7 +6,7 @@ foreach(suffix "" "-asan")
     continue()
   endif()
 
-  set(target_pipeline "great-hole-pipeline${suffix}")
+  set(target_pipeline "great-hole-core-pipeline${suffix}")
 
   add_library(${target_pipeline} STATIC
     PipelineGraph.cpp

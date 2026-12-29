@@ -55,15 +55,18 @@ Documentation in this project is split into two categories based on target audie
 - **src/base**:
   - [src/base/README.md](../../src/base/README.md) - ServiceBase subclassing interface and thread-safety details.
   - [src/base/DESIGN.md](../../src/base/DESIGN.md) - Internal design details and ServiceContextPtr race protection.
-- **src/pipeline**:
-  - [src/pipeline/README.md](../../src/pipeline/README.md) - Public APIs for the generic, endpoint-agnostic DAG pipeline engine (`PipelineGraph`, `PipelineNodeBase`, `PipelineSink`, `ConstraintBox`, `FanInNode`, `FanOutNode`).
-  - [src/pipeline/DESIGN.md](../../src/pipeline/DESIGN.md) - Internal design specs for dependency isolation, control-fiber structured concurrency, constraint negotiation, and snapshot derivation.
-- **src/core**:
-  - [src/core/README.md](../../src/core/README.md) - Public APIs and abstractions for the core network modules including Endpoints, Pipelines, Filters, and PacketBuilder.
-  - [src/core/DESIGN.md](../../src/core/DESIGN.md) - Internal architectures, dynamic multiplexing protocol, state machines, and implementation details.
-- **src/core/windows**:
-  - [src/core/windows/README.md](../../src/core/windows/README.md) - Public APIs and integration guidelines for Windows WinDivert packet capture.
-  - [src/core/windows/DESIGN.md](../../src/core/windows/DESIGN.md) - Internal architecture of the Windows WinDivert module, detailing packet filter rules and asynchronous integration.
+- **src/core/pipeline**:
+  - [src/core/pipeline/README.md](../../src/core/pipeline/README.md) - Public APIs for the generic, endpoint-agnostic DAG pipeline engine (`PipelineGraph`, `PipelineNodeBase`, `PipelineSink`, `ConstraintBox`, `FanInNode`, `FanOutNode`).
+  - [src/core/pipeline/DESIGN.md](../../src/core/pipeline/DESIGN.md) - Internal design specs for dependency isolation, control-fiber structured concurrency, constraint negotiation, and snapshot derivation.
+- **src/core/endpoints**:
+  - [src/core/endpoints/README.md](../../src/core/endpoints/README.md) - Public APIs for `Packet`, `PipelineUsageCounter`, and network/OS `Endpoint` implementations (TUN, UDP, UdpMux, UdpDynMux).
+  - [src/core/endpoints/DESIGN.md](../../src/core/endpoints/DESIGN.md) - Internal architecture, dynamic multiplexing protocol, pipe teardown, and socket startup error handling.
+- **src/core/endpoints/windows**:
+  - [src/core/endpoints/windows/README.md](../../src/core/endpoints/windows/README.md) - Public APIs and integration guidelines for Windows WinDivert packet capture.
+  - [src/core/endpoints/windows/DESIGN.md](../../src/core/endpoints/windows/DESIGN.md) - Internal architecture of the Windows WinDivert module, detailing packet filter rules and asynchronous integration.
+- **src/core/nodes**:
+  - [src/core/nodes/README.md](../../src/core/nodes/README.md) - Public APIs for `PacketConstraint`, `EndpointNode`, `Filter`/`FilterXor`/`FilterNode`, and `PacketOperator`/`PacketOperatorNode`.
+  - [src/core/nodes/DESIGN.md](../../src/core/nodes/DESIGN.md) - Internal design specs for `Packet` and `Endpoint` pipeline adapters, headroom negotiation, and timed packet operators.
 - **src/application**:
   - [src/application/README.md](../../src/application/README.md) - Public APIs and integration guidelines for connection tracking, VPN server, and multi-channel VPN client.
   - [src/application/DESIGN.md](../../src/application/DESIGN.md) - Internal architecture of the application module, detailing ConnectionTracker tables, timeouts, and ICMP matching.

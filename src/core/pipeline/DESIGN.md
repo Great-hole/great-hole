@@ -1,12 +1,12 @@
-# GreatHole Pipeline Module Internal Design (`great-hole-pipeline`)
+# GreatHole Pipeline Module Internal Design (`great-hole-core-pipeline`)
 
-This document describes the internal architecture, concurrency invariants, and constraint-solving model of `great-hole-pipeline`.
+This document describes the internal architecture, concurrency invariants, and constraint-solving model of `great-hole-core-pipeline`.
 
 ## 1. Layering & Dependency Isolation
 
-`great-hole-pipeline` sits directly above `omni-base`, `omni-fiber`, and `great-hole-interface`, and strictly below `great-hole-core`. It contains zero references to `Endpoint`, `EndpointNode`, `Packet`, or `Filter`:
+`great-hole-core-pipeline` sits directly above `omni-base`, `omni-fiber`, and `great-hole-interface`, and strictly below `great-hole-core-nodes`. It contains zero references to `Endpoint`, `EndpointNode`, `Packet`, or `Filter`:
 
-- Message-specific constraint traits (such as `MessageTraits<Packet>` / `PacketConstraint`) live alongside their message types in consumer modules (e.g., `src/core/PacketConstraint.hpp`).
+- Message-specific constraint traits (such as `MessageTraits<Packet>` / `PacketConstraint`) live alongside their consumer adapters (e.g., `src/core/nodes/PacketConstraint.hpp`).
 - Active source nodes (such as `EndpointNode` or `PacketOperatorNode`) inherit from both `PipelineNodeBase` and `GraphWorkerNode`, exposing their downstream edges via `GetDownstreamEdges()`, seeding producer constraints via `TranslateForwardConstraint(std::nullopt, outEdge)`, and applying resolved output constraints via `OnResolvedOutputConstraint()`.
 
 ## 2. Control-Plane Concurrency Model
