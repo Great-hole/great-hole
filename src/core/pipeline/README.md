@@ -17,7 +17,7 @@ The `pipeline` module provides a generic, message-type-agnostic directed acyclic
   - `GraphWorkerNode`: Active fiber worker interface (`GetWorkerName()`, `RunWorker(Cancel&)`, optional `OnDetached()`).
   - `TapNode<Msg>`: Generic read-only observer pass-through node.
 - **`MessageTraits<Msg>` / `ConstraintBox`** (`PipelineConstraint.hpp`):
-  - Specialize `MessageTraits<Msg>` for each message type with `Constraint`, `kTypeName`, `MergeForward`, `MergeBackward`, `IsSatisfiable`, and optional `Clone`.
+  - Specialize `MessageTraits<Msg>` for each message type with `Constraint`, `kTypeName`, `MergeForward`, `MergeBackward`, `Resolve`, `IsSatisfiable`, and optional `Clone`.
   - `ConstraintBox` type-erases constraints inside `PipelineGraph`'s DAG solver.
 - **`FanInNode<Msg>` / `FanOutNode<Msg>`** (`PipelineRoutingNodes.hpp`):
   - `FanInNode<Msg>`: Direct-mode `N → 1` serializer using a cancel-aware `Omni::Fiber::Mutex`, with `Drain()` for hot-swap synchronization.

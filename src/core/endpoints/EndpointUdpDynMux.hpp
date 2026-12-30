@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -22,6 +24,7 @@ namespace gh {
 class UdpDynMux : public RpcServiceBase, public ResolveFor {
 public:
   static constexpr size_t kPskSize = 16;
+  static constexpr std::size_t kHeaderSize = sizeof(uint16_t);
   using PskType = std::array<uint8_t, kPskSize>;
 
   class Channel;
@@ -92,6 +95,11 @@ public:
   auto WriteTo(boost::asio::ip::udp::endpoint peer, Packet& packet, Cancel& cancel)
       -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void BumpReadHeadroom(std::size_t required) {
+    const std::size_t extra = required > kHeaderSize ? required - kHeaderSize : 0;
+    _ReadHeadroom = std::max(_ReadHeadroom, extra);
+  }
+  [[nodiscard]] auto GetReadHeadroom() const -> std::size_t { return _ReadHeadroom; }
 
   auto GetName() const -> std::string override;
 
@@ -132,6 +140,7 @@ private:
 
   std::mt19937 _Prng;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  std::size_t _ReadHeadroom = 0;
 };
 
 class UdpDynMux::Channel : public Endpoint {
@@ -160,7 +169,9 @@ public:
   auto GetRoundTripTime() const -> std::chrono::milliseconds { return _RoundTripTime; }
   auto GetChannelState() const -> State { return _State; }
 
-  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint16_t); }
+  [[nodiscard]] auto GetProvidedHeadroom() const -> std::size_t override { return kHeaderSize; }
+  void SetReadHeadroom(std::size_t headroom) override { _Parent.BumpReadHeadroom(headroom); }
+  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return kHeaderSize; }
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 

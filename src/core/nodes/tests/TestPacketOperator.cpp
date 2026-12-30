@@ -23,6 +23,7 @@
 #include "Event.hpp"
 #include "Manager.hpp"
 #include "Packet.hpp"
+#include "PacketConstraint.hpp"
 #include "PacketOperator.hpp"
 #include "PacketOperatorNode.hpp"
 #include "PipelineConstraint.hpp"
@@ -378,9 +379,8 @@ TEST(PacketOperatorTest, ConstraintNegotiationHeadroomAndWorkerSnapshot) {
 
     auto srcEp = std::make_shared<ZeroHeadroomEndpoint>("zero_hr_ep");
     EXPECT_FALSE(co_await srcEp->Start());
-    // EndpointNode with 0 available headroom must still succeed because PacketOperatorNode
-    // resets forward AvailableHeadroom and does not propagate headroom backward.
-    auto srcNode = std::make_shared<EndpointNode>(srcEp, "src_node", 0);
+    // PacketOperatorNode does not propagate downstream headroom backward to upstream EndpointNode.
+    auto srcNode = std::make_shared<EndpointNode>(srcEp, "src_node");
 
     auto sinkB = std::make_shared<RecordingSink>("sink_b", 6);
     auto opB = std::make_shared<WakeableOperator>();
@@ -393,7 +393,7 @@ TEST(PacketOperatorTest, ConstraintNegotiationHeadroomAndWorkerSnapshot) {
     EXPECT_FALSE(co_await graph->AttachWorker(srcNode));
     EXPECT_FALSE(co_await graph->AttachWorker(nodeB));
 
-    EXPECT_EQ(srcNode->GetReadHeadroom(), 0U);
+    EXPECT_EQ(srcNode->GetPipelinePacketHeadroom(), 0U);
     EXPECT_EQ(nodeA->GetOutHeadroom(), 8U);
     EXPECT_EQ(opA->ObservedHeadroom, 8U);
     EXPECT_EQ(nodeB->GetOutHeadroom(), 6U);

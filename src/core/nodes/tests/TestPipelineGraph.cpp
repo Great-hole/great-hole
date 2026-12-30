@@ -14,7 +14,11 @@
 #include "Coroutine.hpp"
 #include "Endpoint.hpp"
 #include "EndpointNode.hpp"
+#include "EndpointUdp.hpp"
+#include "EndpointUdpDynMux.hpp"
+#include "EndpointUdpMux.hpp"
 #include "ErrorCode.hpp"
+#include "ResolverStaticEndpoint.hpp"
 #include "Event.hpp"
 #include "Fiber.hpp"
 #include "FilterNode.hpp"
@@ -56,6 +60,7 @@ template <> struct MessageTraits<ControlMsg> {
 
   static auto MergeForward(const Constraint& /*lhs*/, const Constraint& /*rhs*/) -> Constraint { return {}; }
   static auto MergeBackward(const Constraint& /*lhs*/, const Constraint& /*rhs*/) -> Constraint { return {}; }
+  static auto Resolve(const Constraint& /*forward*/, const Constraint& /*backward*/) -> Constraint { return {}; }
   static auto IsSatisfiable(const Constraint& /*constraint*/) -> ErrorCode { return ErrorCode{}; }
   static auto CheckMessage(const Constraint& /*constraint*/, const ControlMsg& /*msg*/) -> ErrorCode {
     return ErrorCode{};
@@ -81,6 +86,15 @@ template <> struct MessageTraits<std::span<Packet>> {
         .MaxBatchSize = (lhs.MaxBatchSize == 0) ? rhs.MaxBatchSize
                         : (rhs.MaxBatchSize == 0) ? lhs.MaxBatchSize
                                                   : std::min(lhs.MaxBatchSize, rhs.MaxBatchSize),
+    };
+  }
+
+  static auto Resolve(const Constraint& forward, const Constraint& backward) -> Constraint {
+    return {
+        .PerPacket = MessageTraits<Packet>::Resolve(forward.PerPacket, backward.PerPacket),
+        .MaxBatchSize = (forward.MaxBatchSize == 0) ? backward.MaxBatchSize
+                        : (backward.MaxBatchSize == 0) ? forward.MaxBatchSize
+                                                       : std::min(forward.MaxBatchSize, backward.MaxBatchSize),
     };
   }
 
@@ -326,12 +340,7 @@ public:
       return outEdge.MakeDefaultConstraint();
     }
     auto pkt = input->Get<Packet>();
-    if (pkt.AvailableHeadroom < _HeaderBytes) {
-      return std::unexpected(Error(AppErrorCategory::kInvalidPacketReserved));
-    }
-    if (pkt.AvailableHeadroom != std::numeric_limits<std::size_t>::max()) {
-      pkt.AvailableHeadroom -= _HeaderBytes;
-    }
+    pkt.GuaranteedHeadroom = (pkt.GuaranteedHeadroom > _HeaderBytes) ? (pkt.GuaranteedHeadroom - _HeaderBytes) : 0;
     return ConstraintBox::Make<Packet>(pkt);
   }
 
@@ -798,7 +807,7 @@ TEST(PipelineGraphTest, HeadroomAccumulatesAndFanOutMergesAndDynamicAttachBumps)
 
     epNode->SetReadTarget(fanOut);
     EXPECT_FALSE(co_await graph->AttachWorker(epNode));
-    EXPECT_EQ(epNode->GetReadHeadroom(), 2U);
+    EXPECT_EQ(epNode->GetPipelinePacketHeadroom(), 2U);
 
     // Add a chained branch requiring 4 (prepend) + 3 (sink) = 7 bytes.
     auto sink3 = std::make_shared<RecordingSink>("sink3", ErrorCode{}, 3);
@@ -807,10 +816,10 @@ TEST(PipelineGraphTest, HeadroomAccumulatesAndFanOutMergesAndDynamicAttachBumps)
 
     // Re-resolve bumps headroom from 2 -> 7.
     EXPECT_FALSE(graph->ResolveConstraints());
-    EXPECT_EQ(epNode->GetReadHeadroom(), 7U);
+    EXPECT_EQ(epNode->GetPipelinePacketHeadroom(), 7U);
 
     // CheckMessage detects undersized pre-bump packet vs properly sized packet.
-    PacketConstraint resolved{.RequiredHeadroom = epNode->GetReadHeadroom()};
+    PacketConstraint resolved{.RequiredHeadroom = epNode->GetPipelinePacketHeadroom()};
     EXPECT_EQ(MessageTraits<Packet>::CheckMessage(resolved, MakePacket(1, 4, 2)),
               Error(AppErrorCategory::kInvalidPacketReserved));
     EXPECT_FALSE(MessageTraits<Packet>::CheckMessage(resolved, MakePacket(1, 4, 7)));
@@ -826,31 +835,25 @@ TEST(PipelineGraphTest, HeadroomAccumulatesAndFanOutMergesAndDynamicAttachBumps)
   EXPECT_TRUE(passed);
 }
 
-TEST(PipelineGraphTest, HeadroomConflictAndCycleAreRejected) {
+TEST(PipelineGraphTest, CycleIsRejected) {
   boost::asio::io_context io;
   Omni::Fiber::AsioExecutor executor(io.get_executor());
   Omni::Fiber::Manager manager(executor);
 
   bool passed = false;
   manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
-    auto ep = std::make_shared<MockQueueEndpoint>("fixed_src");
+    auto ep = std::make_shared<MockQueueEndpoint>("src");
     EXPECT_FALSE(co_await ep->Start());
-    auto graph = std::make_shared<PipelineGraph>("ConflictGraph");
+    auto graph = std::make_shared<PipelineGraph>("CycleGraph");
     EXPECT_FALSE(co_await graph->Start());
-
-    // Fixed producer cap = 4 bytes, downstream requires 6 bytes -> rejected.
-    auto epNode = std::make_shared<EndpointNode>(ep, "fixedNode", 4);
-    auto sink = std::make_shared<RecordingSink>("sink6", ErrorCode{}, 6);
-    epNode->SetReadTarget(sink);
-    EXPECT_EQ(co_await graph->AttachWorker(epNode), Error(AppErrorCategory::kInvalidPacketReserved));
 
     // Cycle detection: nodeA -> nodeB -> nodeA.
     auto nodeA = std::make_shared<HeaderPrependNode>("A", 2, nullptr);
     auto nodeB = std::make_shared<HeaderPrependNode>("B", 2, nodeA);
     nodeA->SetNext(nodeB);
-    auto epNodeUnbounded = std::make_shared<EndpointNode>(ep, "unboundedNode");
-    epNodeUnbounded->SetReadTarget(nodeA);
-    EXPECT_EQ(co_await graph->AttachWorker(epNodeUnbounded), std::make_error_code(std::errc::invalid_argument));
+    auto epNode = std::make_shared<EndpointNode>(ep, "epNode");
+    epNode->SetReadTarget(nodeA);
+    EXPECT_EQ(co_await graph->AttachWorker(epNode), std::make_error_code(std::errc::invalid_argument));
     nodeA->SetNext(nullptr); // Break cycle for clean teardown.
 
     EXPECT_FALSE(co_await graph->Stop());
@@ -883,7 +886,7 @@ TEST(PipelineGraphTest, BatchNodeTranslatesConstraintsAcrossMessageTypes) {
     epNode->SetReadTarget(batchNode);
     EXPECT_FALSE(co_await graph->AttachWorker(epNode));
     // Backward translation propagated per-packet headroom 5 across Packet <-> std::span<Packet>.
-    EXPECT_EQ(epNode->GetReadHeadroom(), 5U);
+    EXPECT_EQ(epNode->GetPipelinePacketHeadroom(), 5U);
     // Downstream MaxBatchSize=2 clamped BatchNode's effective batch size from 8 -> 2.
     EXPECT_EQ(batchNode->GetEffectiveBatch(), 2U);
 
@@ -898,6 +901,256 @@ TEST(PipelineGraphTest, BatchNodeTranslatesConstraintsAcrossMessageTypes) {
 
     EXPECT_FALSE(co_await graph->Stop());
     EXPECT_FALSE(co_await ep->Stop());
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+namespace {
+
+// Translating node that strips a header (freeing front headroom).
+class HeaderStripNode final : public PipelineNodeBase, public PipelineSink<Packet> {
+public:
+  HeaderStripNode(std::string name, std::size_t headerBytes, std::shared_ptr<PipelineSink<Packet>> next)
+      : _Name(std::move(name)), _HeaderBytes(headerBytes), _Next(std::move(next)) {}
+
+  [[nodiscard]] auto GetName() const -> std::string override { return _Name; }
+  [[nodiscard]] auto GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> override {
+    if (auto edge = MakePipelineEdge(_Next); edge.has_value()) {
+      return {std::move(*edge)};
+    }
+    return {};
+  }
+
+  [[nodiscard]] auto TranslateForwardConstraint(const std::optional<ConstraintBox>& input,
+                                                const PipelineEdgeInfo& outEdge) const
+      -> std::expected<ConstraintBox, ErrorCode> override {
+    if (outEdge.MessageType != std::type_index(typeid(Packet))) {
+      return outEdge.MakeDefaultConstraint();
+    }
+    PacketConstraint pkt = input.has_value() ? input->Get<Packet>() : PacketConstraint{};
+    pkt.GuaranteedHeadroom += _HeaderBytes;
+    return ConstraintBox::Make<Packet>(pkt);
+  }
+
+  [[nodiscard]] auto TranslateBackwardConstraint(const PipelineEdgeInfo& /*outEdge*/,
+                                                 const ConstraintBox& outConstraint,
+                                                 std::type_index inputType) const
+      -> std::expected<std::optional<ConstraintBox>, ErrorCode> override {
+    if (inputType != std::type_index(typeid(Packet))) {
+      return std::nullopt;
+    }
+    auto pkt = outConstraint.Get<Packet>();
+    pkt.RequiredHeadroom = (pkt.RequiredHeadroom > _HeaderBytes) ? (pkt.RequiredHeadroom - _HeaderBytes) : 0;
+    return ConstraintBox::Make<Packet>(pkt);
+  }
+
+  auto OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge*/, const ConstraintBox& constraint)
+      -> ErrorCode override {
+    if (const auto* pkt = constraint.TryGet<Packet>(); pkt != nullptr) {
+      ResolvedOutput = *pkt;
+    }
+    return ErrorCode{};
+  }
+
+  auto Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    if (!_Next) {
+      co_return ErrorCode{};
+    }
+    co_return co_await _Next->Push(packet, cancel);
+  }
+
+  PacketConstraint ResolvedOutput;
+
+private:
+  std::string _Name;
+  std::size_t _HeaderBytes = 0;
+  std::shared_ptr<PipelineSink<Packet>> _Next;
+};
+
+class DynMuxTestNotification final : public UdpDynMux::ChannelNotification {
+public:
+  auto OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& /*target*/) -> Omni::Fiber::Coroutine<void> override {
+    EstablishedCount += 1;
+    if (EstablishedCount >= ExpectedEstablished && ReadyEvent && !ReadyEvent->IsFired()) {
+      ReadyEvent->Fire();
+    }
+    co_return;
+  }
+  auto OnChannelClosed(UdpDynMux::ChannelNotificationTarget& /*target*/) -> Omni::Fiber::Coroutine<void> override {
+    co_return;
+  }
+
+  auto WaitEstablished(int count) -> Omni::Fiber::Coroutine<void> {
+    if (EstablishedCount >= count) {
+      co_return;
+    }
+    ExpectedEstablished = count;
+    ReadyEvent = std::make_shared<Omni::Fiber::Event<void>>();
+    co_await *ReadyEvent;
+  }
+
+  int EstablishedCount = 0;
+  int ExpectedEstablished = 0;
+  std::shared_ptr<Omni::Fiber::Event<void>> ReadyEvent;
+};
+
+} // namespace
+
+TEST(PipelineGraphTest, HeaderStripNodePropagatesGuaranteedHeadroomAndSubtractsBackward) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto ep = std::make_shared<MockQueueEndpoint>("capped_src");
+    EXPECT_FALSE(co_await ep->Start());
+    auto graph = std::make_shared<PipelineGraph>("StripGraph");
+    EXPECT_FALSE(co_await graph->Start());
+
+    // HeaderStrip(2) adds 2 bytes of guaranteed headroom, so upstream only needs 3 - 2 = 1 byte for Sink(3).
+    auto epNode = std::make_shared<EndpointNode>(ep, "srcNode");
+    auto sink = std::make_shared<RecordingSink>("sink3", ErrorCode{}, 3);
+    auto strip = std::make_shared<HeaderStripNode>("strip2", 2, sink);
+
+    epNode->SetReadTarget(strip);
+    EXPECT_FALSE(co_await graph->AttachWorker(epNode));
+
+    // Upstream only needs 3 - 2 = 1 byte of headroom.
+    EXPECT_EQ(epNode->GetPipelinePacketHeadroom(), 1U);
+    // Consensus preserved GuaranteedHeadroom = 2 from forward pass on strip -> sink edge.
+    EXPECT_EQ(strip->ResolvedOutput.GuaranteedHeadroom, 2U);
+    EXPECT_EQ(strip->ResolvedOutput.RequiredHeadroom, 3U);
+    EXPECT_EQ(strip->ResolvedOutput.ExtraReservationNeeded(), 1U);
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await ep->Stop());
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, UdpEndpointsPropagateHeadroomAcrossPipelineGraph) {
+  using boost::asio::ip::udp;
+
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+
+    // 1) Udp -> UdpDynMux -> UdpMux end-to-end chain:
+    //    - Udp (Provided=0) -> UdpDynMux (Required=2): Udp reserves 2 bytes.
+    //    - UdpDynMux (Provided=2) -> UdpMux (Required=1): UdpDynMux reserves 0 extra bytes.
+    //    - UdpDynMux (Provided=2) -> HeaderPrepend(4) -> UdpMux (Required=1): total Required=5, UdpDynMux reserves 3.
+    auto udpSender = std::make_shared<Udp>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto udpRecv = std::make_shared<Udp>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    EXPECT_FALSE(co_await udpSender->Start());
+    EXPECT_FALSE(co_await udpRecv->Start());
+
+    auto udpTxCh = co_await udpSender->CreateChannel(udpRecv->LocalEndpoint());
+    auto udpRxCh = co_await udpRecv->CreateChannel(udpSender->LocalEndpoint());
+    EXPECT_NE(udpTxCh, nullptr);
+    EXPECT_NE(udpRxCh, nullptr);
+    if (!udpTxCh || !udpRxCh) {
+      co_return;
+    }
+
+    DynMuxTestNotification dynNotifyA;
+    DynMuxTestNotification dynNotifyB;
+    auto dynA = std::make_shared<UdpDynMux>(io.get_executor(),
+                                            udp::endpoint(boost::asio::ip::address_v6::loopback(), 0), dynNotifyA);
+    auto dynB = std::make_shared<UdpDynMux>(io.get_executor(),
+                                            udp::endpoint(boost::asio::ip::address_v6::loopback(), 0), dynNotifyB);
+    EXPECT_FALSE(co_await dynA->Start());
+    EXPECT_FALSE(co_await dynB->Start());
+
+    UdpDynMux::PskType psk = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    UdpDynMux::ChannelNotificationTarget targetA;
+    UdpDynMux::ChannelNotificationTarget targetB;
+    auto dynChA = co_await dynA->CreateChannel(psk, targetA, std::make_shared<ResolverStaticEndpoint>(dynB->LocalEndpoint()));
+    auto dynChB = co_await dynB->CreateChannel(psk, targetB);
+    EXPECT_NE(dynChA, nullptr);
+    EXPECT_NE(dynChB, nullptr);
+    if (!dynChA || !dynChB) {
+      co_return;
+    }
+
+    co_await dynNotifyA.WaitEstablished(1);
+    co_await dynNotifyB.WaitEstablished(1);
+
+    auto muxA = std::make_shared<UdpMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto muxB = std::make_shared<UdpMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    EXPECT_FALSE(co_await muxA->Start());
+    EXPECT_FALSE(co_await muxB->Start());
+
+    auto muxChA = co_await muxA->CreateChannel(7, std::make_shared<ResolverStaticEndpoint>(muxB->LocalEndpoint()));
+    auto muxChB = co_await muxB->CreateChannel(7);
+    EXPECT_NE(muxChA, nullptr);
+    EXPECT_NE(muxChB, nullptr);
+    if (!muxChA || !muxChB) {
+      co_return;
+    }
+
+    auto graph = std::make_shared<PipelineGraph>("UdpHeadroomGraph");
+    EXPECT_FALSE(co_await graph->Start());
+
+    auto udpRxNode = std::make_shared<EndpointNode>(udpRxCh, "udpRx");
+    auto dynNodeA = std::make_shared<EndpointNode>(dynChA, "dynA");
+    auto dynNodeB = std::make_shared<EndpointNode>(dynChB, "dynB");
+    auto muxNodeA = std::make_shared<EndpointNode>(muxChA, "muxA");
+
+    // Wire: udpRx -> dynA:out, dynB -> muxA:out
+    udpRxNode->SetReadTarget(dynNodeA->GetOutputSink());
+    dynNodeB->SetReadTarget(muxNodeA->GetOutputSink());
+
+    EXPECT_FALSE(co_await graph->AttachWorker(udpRxNode));
+    EXPECT_FALSE(co_await graph->AttachWorker(dynNodeB));
+
+    EXPECT_EQ(udpRxNode->GetPipelinePacketHeadroom(), UdpDynMux::kHeaderSize);
+    EXPECT_EQ(udpRecv->GetReadHeadroom(), UdpDynMux::kHeaderSize);
+    // dynB requires 1 byte downstream (UdpMux), but dynB already provides 2 bytes -> 0 extra reservation!
+    EXPECT_EQ(dynNodeB->GetPipelinePacketHeadroom(), UdpMux::kHeaderSize);
+    EXPECT_EQ(dynB->GetReadHeadroom(), 0U);
+
+    // Send 2 packets through the full chain (1st exercises cold-start in-flight safety, 2nd is steady-state zero-copy).
+    Cancel cancel;
+    for (uint8_t seq = 1; seq <= 2; ++seq) {
+      Packet sendPkt = MakePacket(seq, 12, 0);
+      EXPECT_FALSE(co_await udpTxCh->Write(sendPkt, cancel));
+
+      Packet recvPkt;
+      EXPECT_FALSE(co_await muxChB->Read(recvPkt, cancel));
+      EXPECT_EQ(recvPkt.DataSize(), 12U);
+      EXPECT_EQ(recvPkt.Data()[0], seq);
+      EXPECT_GE(recvPkt.FrontSpace(), UdpMux::kHeaderSize);
+    }
+
+    // Now add a branch on dynB requiring 4 (prepend) + 1 (mux) = 5 bytes -> dynB needs 5 - 2 = 3 extra bytes.
+    auto prepend4 = std::make_shared<HeaderPrependNode>("prepend4", 4, muxNodeA->GetOutputSink());
+    EXPECT_FALSE(co_await graph->RestartWorker(dynNodeB, [&]() { dynNodeB->SetReadTarget(prepend4); }));
+    EXPECT_EQ(dynNodeB->GetPipelinePacketHeadroom(), 5U);
+    EXPECT_EQ(dynB->GetReadHeadroom(), 3U);
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await muxB->Stop());
+    EXPECT_FALSE(co_await muxA->Stop());
+    EXPECT_FALSE(co_await dynB->Stop());
+    EXPECT_FALSE(co_await dynA->Stop());
+    EXPECT_FALSE(co_await udpRecv->Stop());
+    EXPECT_FALSE(co_await udpSender->Stop());
+    co_await current.WaitAll();
     passed = true;
     co_return;
   });

@@ -22,7 +22,7 @@ This document describes the internal architecture, concurrency invariants, and c
 2. **Acyclicity & Ordering**: Runs Kahn's topological sort over discovered nodes and edges; rejects cycles with `std::errc::invalid_argument`.
 3. **Forward Pass (producer → consumer)**: Merges incoming `ConstraintBox`es per `std::type_index` via `MergeForward` and calls `TranslateForwardConstraint(matchingInput, outEdge)`. Source nodes with no incoming edges receive `std::nullopt` and emit their producer constraints.
 4. **Backward Pass (consumer → producer)**: Combines `GetRequiredInputConstraint(inputType)` with translated downstream constraints via `TranslateBackwardConstraint(...)` and `MergeBackward`.
-5. **Consensus & Commit**: Merges forward and backward constraints per edge, validates `IsSatisfiable()` on every edge before mutating any node, and then commits via `OnResolvedOutputConstraint()` and `OnResolvedInputConstraint()`.
+5. **Consensus & Commit**: Combines forward and backward constraints per edge via `Resolve(forward, backward)` (keeping producer-side capabilities distinct from consumer-side defaults), validates `IsSatisfiable()` on every edge before mutating any node, and then commits via `OnResolvedOutputConstraint()` and `OnResolvedInputConstraint()`.
 
 ## 4. Snapshot Derivation (`GetSnapshot()`)
 

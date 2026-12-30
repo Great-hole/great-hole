@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <expected>
 #include <memory>
@@ -59,7 +58,7 @@ public:
   void SetOutput(std::shared_ptr<PipelineSink<Packet>> output) { _Output = std::move(output); }
   [[nodiscard]] auto GetOutput() const -> std::shared_ptr<PipelineSink<Packet>> { return _Output; }
   [[nodiscard]] auto GetOperator() const -> const std::shared_ptr<PacketOperator>& { return _Operator; }
-  [[nodiscard]] auto GetOutHeadroom() const -> std::size_t { return _OutHeadroom.load(std::memory_order_relaxed); }
+  [[nodiscard]] auto GetOutHeadroom() const -> std::size_t { return _OutHeadroom; }
 
   // Wakes RunWorker() immediately to invoke PacketOperator::OnTimer() (e.g. for cross-direction
   // session events such as FEC PING echo / feedback or congestion-control ACK opening CWND).
@@ -79,7 +78,7 @@ private:
   std::shared_ptr<PacketOperator> _Operator;
   boost::asio::any_io_executor _Executor;
   std::shared_ptr<PipelineSink<Packet>> _Output;
-  std::atomic<std::size_t> _OutHeadroom{0};
+  std::size_t _OutHeadroom = 0;
 
   boost::asio::steady_timer _Timer;
   std::optional<Omni::Fiber::Event<void>> _WakeEvent;

@@ -348,7 +348,7 @@ auto PipelineGraph::ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase
     std::optional<ConstraintBox> resolved = forwardConstraints[edge.Id];
     if (backwardConstraints[edge.Id].has_value()) {
       if (resolved.has_value()) {
-        auto merged = resolved->MergeBackward(*backwardConstraints[edge.Id]);
+        auto merged = resolved->Resolve(*backwardConstraints[edge.Id]);
         if (!merged.has_value()) {
           return merged.error();
         }

@@ -1236,3 +1236,80 @@ TEST(UdpDynMuxTest, MalformedZeroIdsAndMismatchedAckIgnored) {
   RunEventLoop(io);
   EXPECT_TRUE(testPassed);
 }
+
+
+TEST(UdpDynMuxTest, ReadHeadroomAccountsForStrippedHeader) {
+  struct Notify final : public UdpDynMux::ChannelNotification {
+    auto OnChannelEstablished(UdpDynMux::ChannelNotificationTarget& /*target*/)
+        -> Omni::Fiber::Coroutine<void> override {
+      if (!Ready.IsFired()) {
+        Ready.Fire();
+      }
+      co_return;
+    }
+    auto OnChannelClosed(UdpDynMux::ChannelNotificationTarget& /*target*/) -> Omni::Fiber::Coroutine<void> override {
+      co_return;
+    }
+    Omni::Fiber::Event<void> Ready;
+  };
+
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  Notify notifyA;
+  Notify notifyB;
+  auto devA = std::make_shared<UdpDynMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0),
+                                          notifyA);
+  auto devB = std::make_shared<UdpDynMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0),
+                                          notifyB);
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    EXPECT_FALSE(co_await devA->Start());
+    EXPECT_FALSE(co_await devB->Start());
+
+    UdpDynMux::PskType psk = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    TestTarget targetA;
+    TestTarget targetB;
+    auto chA = co_await devA->CreateChannel(psk, targetA, std::make_shared<ResolverStaticEndpoint>(devB->LocalEndpoint()));
+    auto chB = co_await devB->CreateChannel(psk, targetB);
+    EXPECT_NE(chA, nullptr);
+    EXPECT_NE(chB, nullptr);
+    if (!chA || !chB) {
+      co_return;
+    }
+
+    EXPECT_EQ(chB->GetProvidedHeadroom(), UdpDynMux::kHeaderSize);
+    chB->SetReadHeadroom(2); // Satisfied by stripped 2-byte channel ID -> 0 extra reservation.
+    EXPECT_EQ(devB->GetReadHeadroom(), 0U);
+    chB->SetReadHeadroom(6); // Needs 6 - 2 = 4 extra bytes.
+    EXPECT_EQ(devB->GetReadHeadroom(), 4U);
+
+    co_await notifyA.Ready;
+    co_await notifyB.Ready;
+
+    Cancel cancel;
+    for (int i = 0; i < 2; ++i) {
+      Packet sendPkt(4, UdpDynMux::kHeaderSize);
+      std::ranges::fill(sendPkt.Data(), static_cast<uint8_t>(0x50 + i));
+      EXPECT_FALSE(co_await chA->Write(sendPkt, cancel));
+
+      Packet recvPkt(Packet::kCapacity, 6);
+      EXPECT_FALSE(co_await chB->Read(recvPkt, cancel));
+      EXPECT_EQ(recvPkt.FrontSpace(), 6U);
+      EXPECT_EQ(recvPkt.DataSize(), 4U);
+      EXPECT_EQ(recvPkt.Data()[0], static_cast<uint8_t>(0x50 + i));
+    }
+
+    co_await devA->Stop();
+    co_await devB->Stop();
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}

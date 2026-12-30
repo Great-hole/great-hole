@@ -511,7 +511,7 @@ TEST(FecPipelineGraphTest, OutputConstraintNegotiatesEmittedPacketHeadroom) {
     EXPECT_FALSE(co_await graph->AttachWorker(srcNode));
 
     // FEC constructs fresh output packets, so upstream srcNode headroom stays 0 while enc output headroom becomes 6.
-    EXPECT_EQ(srcNode->GetReadHeadroom(), 0U);
+    EXPECT_EQ(srcNode->GetPipelinePacketHeadroom(), 0U);
     EXPECT_EQ(enc->GetOutHeadroom(), 6U);
 
     Cancel cancel;

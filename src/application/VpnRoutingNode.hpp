@@ -12,6 +12,7 @@
 #include "DnsPacketEndpoint.hpp"
 #include "ErrorCode.hpp"
 #include "Packet.hpp"
+#include "PacketConstraint.hpp"
 #include "PipelineNode.hpp"
 #include "RoutingMode.hpp"
 

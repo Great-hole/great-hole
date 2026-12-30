@@ -505,3 +505,57 @@ TEST(UdpFiberTest, CreateChannelFromResolverEndpoint) {
   RunEventLoop(io);
   EXPECT_TRUE(testPassed);
 }
+
+
+TEST(UdpFiberTest, ReadHeadroomPropagationAndInFlightFallback) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  auto udp1 = std::make_shared<Udp>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+  auto udp2 = std::make_shared<Udp>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    EXPECT_FALSE(co_await udp1->Start());
+    EXPECT_FALSE(co_await udp2->Start());
+
+    auto ch1 = co_await udp1->CreateChannel(udp2->LocalEndpoint());
+    auto ch2 = co_await udp2->CreateChannel(udp1->LocalEndpoint());
+    EXPECT_NE(ch1, nullptr);
+    EXPECT_NE(ch2, nullptr);
+    if (!ch1 || !ch2) {
+      co_return;
+    }
+
+    EXPECT_EQ(ch2->GetProvidedHeadroom(), 0U);
+    ch2->SetReadHeadroom(6);
+    ch2->SetReadHeadroom(2); // Monotonic max: stays 6.
+    EXPECT_EQ(udp2->GetReadHeadroom(), 6U);
+
+    Cancel cancel;
+    // 1st packet tests in-flight fallback (ReadLoop already allocated 0-offset packet before SetReadHeadroom).
+    // 2nd packet tests steady-state zero-copy allocation with offset 6.
+    for (int i = 0; i < 2; ++i) {
+      Packet sendPkt(4, 0);
+      std::ranges::fill(sendPkt.Data(), static_cast<uint8_t>(0xA0 + i));
+      EXPECT_FALSE(co_await ch1->Write(sendPkt, cancel));
+
+      Packet recvPkt(Packet::kCapacity, 6);
+      EXPECT_FALSE(co_await ch2->Read(recvPkt, cancel));
+      EXPECT_GE(recvPkt.FrontSpace(), 6U);
+      EXPECT_EQ(recvPkt.DataSize(), 4U);
+      EXPECT_EQ(recvPkt.Data()[0], static_cast<uint8_t>(0xA0 + i));
+    }
+
+    co_await udp1->Stop();
+    co_await udp2->Stop();
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}

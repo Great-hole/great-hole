@@ -5,10 +5,10 @@ The `core/nodes` module provides the `Packet`-specialized pipeline nodes, filter
 ## Components Overview
 
 ### 1. Packet Constraint Traits (`PacketConstraint.hpp`)
-- **`PacketConstraint` / `MessageTraits<Packet>`**: Negotiates packet headroom automatically across `PipelineGraph` DAGs (`MergeForward`, `MergeBackward`, `IsSatisfiable`, `CheckMessage`, `EnsureMessage`, `Clone`).
+- **`PacketConstraint` / `MessageTraits<Packet>`**: Models edge-boundary headroom (`RequiredHeadroom`, `GuaranteedHeadroom`, `ExtraReservationNeeded()`) and negotiates packet headroom automatically across `PipelineGraph` DAGs (`MergeForward`, `MergeBackward`, `Resolve`, `IsSatisfiable`, `CheckMessage`, `EnsureMessage`, `Clone`).
 
 ### 2. Endpoint Adapter (`EndpointNode.hpp`)
-- **`EndpointNode`**: Pure single-caller `PipelineNodeBase` + `GraphWorkerNode` adapter around `gh::Endpoint` (no internal mutex or queue). Allocates read packets with the negotiated `_ReadHeadroom`, which bumps automatically if a newly attached branch requires more headroom.
+- **`EndpointNode`**: Pure single-caller `PipelineNodeBase` + `GraphWorkerNode` adapter around `gh::Endpoint` (no internal mutex, atomic, or queue; designed for single-OS-thread cooperative OmniFiber execution). Allocates read packets with the negotiated `_PipelinePacketHeadroom` and forwards it to `EndpointInput::SetReadHeadroom()`, bumping automatically if a newly attached branch requires more headroom.
 
 ### 3. Filters (`Filter.hpp`, `FilterXor.hpp`, `FilterNode.hpp`)
 - **`Filter`**: Asynchronous in-place packet transformation interface.

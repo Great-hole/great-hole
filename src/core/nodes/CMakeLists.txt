@@ -20,6 +20,7 @@ foreach(suffix "" "-asan")
 
   target_link_libraries(${target_nodes} PUBLIC
     Boost::log
+    Microsoft.GSL::GSL
     omni-fiber${suffix}
     great-hole-interface${suffix}
     great-hole-core-pipeline${suffix}

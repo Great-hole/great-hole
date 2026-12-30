@@ -33,6 +33,10 @@ public:
       return MessageTraits<Msg>::MergeBackward(std::any_cast<const Constraint&>(lhs),
                                                std::any_cast<const Constraint&>(rhs));
     };
+    box._Resolve = [](const std::any& forward, const std::any& backward) -> std::any {
+      return MessageTraits<Msg>::Resolve(std::any_cast<const Constraint&>(forward),
+                                         std::any_cast<const Constraint&>(backward));
+    };
     box._IsSatisfiable = [](const std::any& val) -> ErrorCode {
       return MessageTraits<Msg>::IsSatisfiable(std::any_cast<const Constraint&>(val));
     };
@@ -78,6 +82,15 @@ public:
     return merged;
   }
 
+  [[nodiscard]] auto Resolve(const ConstraintBox& backward) const -> std::expected<ConstraintBox, ErrorCode> {
+    if (_Type != backward._Type) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+    ConstraintBox resolved = *this;
+    resolved._Value = _Resolve(_Value, backward._Value);
+    return resolved;
+  }
+
   [[nodiscard]] auto IsSatisfiable() const -> ErrorCode { return _IsSatisfiable ? _IsSatisfiable(_Value) : ErrorCode{}; }
 
 private:
@@ -88,6 +101,7 @@ private:
   std::any _Value;
   std::function<std::any(const std::any&, const std::any&)> _MergeForward;
   std::function<std::any(const std::any&, const std::any&)> _MergeBackward;
+  std::function<std::any(const std::any&, const std::any&)> _Resolve;
   std::function<ErrorCode(const std::any&)> _IsSatisfiable;
 };
 

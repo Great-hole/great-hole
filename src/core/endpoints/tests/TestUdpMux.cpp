@@ -14,6 +14,7 @@
 #include "Manager.hpp"
 #include "Packet.hpp"
 #include "ResolverHelper.hpp"
+#include "ResolverStaticEndpoint.hpp"
 
 using boost::asio::ip::udp;
 using namespace gh;
@@ -325,6 +326,58 @@ TEST(UdpMuxTest, DirectServerToServerMux) {
     co_await serverA->Stop();
     co_await serverB->Stop();
 
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpMuxTest, ReadHeadroomAccountsForStrippedHeader) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  auto serverA = std::make_shared<UdpMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+  auto serverB = std::make_shared<UdpMux>(io.get_executor(), udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    EXPECT_FALSE(co_await serverA->Start());
+    EXPECT_FALSE(co_await serverB->Start());
+
+    auto chA = co_await serverA->CreateChannel(10, std::make_shared<ResolverStaticEndpoint>(serverB->LocalEndpoint()));
+    auto chB = co_await serverB->CreateChannel(10);
+    EXPECT_NE(chA, nullptr);
+    EXPECT_NE(chB, nullptr);
+    if (!chA || !chB) {
+      co_return;
+    }
+
+    EXPECT_EQ(chB->GetProvidedHeadroom(), UdpMux::kHeaderSize);
+    chB->SetReadHeadroom(1); // Satisfied by stripped 1-byte mux header -> 0 extra reservation.
+    EXPECT_EQ(serverB->GetReadHeadroom(), 0U);
+    chB->SetReadHeadroom(5); // Needs 5 - 1 = 4 extra bytes.
+    EXPECT_EQ(serverB->GetReadHeadroom(), 4U);
+
+    Cancel cancel;
+    for (int i = 0; i < 2; ++i) {
+      Packet sendPkt(4, UdpMux::kHeaderSize);
+      std::ranges::fill(sendPkt.Data(), static_cast<uint8_t>(0x30 + i));
+      EXPECT_FALSE(co_await chA->Write(sendPkt, cancel));
+
+      Packet recvPkt(Packet::kCapacity, 5);
+      EXPECT_FALSE(co_await chB->Read(recvPkt, cancel));
+      EXPECT_EQ(recvPkt.FrontSpace(), 5U);
+      EXPECT_EQ(recvPkt.DataSize(), 4U);
+      EXPECT_EQ(recvPkt.Data()[0], static_cast<uint8_t>(0x30 + i));
+    }
+
+    co_await serverA->Stop();
+    co_await serverB->Stop();
     co_await current.WaitAll();
     testPassed = true;
     co_return;

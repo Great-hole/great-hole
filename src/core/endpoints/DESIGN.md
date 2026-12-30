@@ -8,7 +8,11 @@ This document describes the internal architecture, concurrency choices, and prot
 
 `great-hole-core-endpoints` sits above `omni-base`, `omni-fiber`, and `omni-resolver`, with zero dependency on `great-hole-core-pipeline` or `great-hole-core-nodes`.
 
-- **Fiber I/O**: Endpoints execute reads and writes cooperatively on `omni-fiber` coroutines over Boost.Asio primitives. Zero-copy transfer is preferred via `std::span<uint8_t>` and `Packet` front headroom (`EndpointOutput::GetRequiredHeadroom()` declares endpoint headroom demand such as `UdpMux::Channel` = `1` and `UdpDynMux::Channel` = `sizeof(uint16_t)`).
+- **Fiber I/O & Read Headroom Propagation**: Endpoints execute reads and writes cooperatively on `omni-fiber` coroutines over Boost.Asio primitives on a single OS thread (no `std::atomic` on `_ReadHeadroom`). Zero-copy transfer is preferred via `std::span<uint8_t>` and `Packet` front headroom:
+  - `EndpointOutput::GetRequiredHeadroom()` declares endpoint write demand (`UdpMux::Channel` = `1`, `UdpDynMux::Channel` = `sizeof(uint16_t)`).
+  - `EndpointInput::GetProvidedHeadroom()` declares minimum front headroom inherently freed by the endpoint before returning payload packets (`UdpMux::Channel` = `1`, `UdpDynMux::Channel` = `sizeof(uint16_t)`).
+  - `EndpointInput::SetReadHeadroom(std::size_t)` propagates monotonic max headroom to parent socket/TUN readers (`EndpointTunSplitIp`, `Udp`, `UdpMux`, `UdpDynMux`). Because `UdpMux::ReadLoop` and `UdpDynMux::ReadLoop` strip their wire header via `PopFront` (increasing `_Offset` by `kHeaderSize`), `BumpReadHeadroom(required)` only reserves `extra = required > kHeaderSize ? required - kHeaderSize : 0` before receiving.
+  - Because `ReadLoop` starts during `Start()` (before `PipelineGraph::AttachWorker` calls `SetReadHeadroom`), `Channel::Read` in `EndpointTunSplitIp`, `Udp`, `UdpMux`, and `UdpDynMux` calls `Packet::EnsureFrontSpace(requiredHeadroom)` after moving from the pipe—zero-copy in steady state and safe for cold-start in-flight packets.
 - **Shutdown Synchronization**: Every `Endpoint` inherits `EndpointMixin`, holding a `PipelineUsageCounter`. During `DoGracefulStop()`, endpoints await `_PipelineUsageCounter.WaitPipeline()` so active readers/writers finish before underlying handles/sockets are torn down.
 
 ---

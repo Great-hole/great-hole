@@ -202,7 +202,9 @@ auto UdpDynMux::Channel::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Co
                                    Omni::Fiber::SelectPair(_DataPacket.GetConsumer(), [&](auto data) -> ErrorCode {
                                      if (data.has_value()) {
                                        _LastSeen = std::chrono::steady_clock::now();
+                                       const auto requiredHeadroom = packet.FrontSpace();
                                        packet = std::move(data.value());
+                                       packet.EnsureFrontSpace(requiredHeadroom);
                                        return ErrorCode{};
                                      } else {
                                        packet._Length = 0;
@@ -562,7 +564,7 @@ auto UdpDynMux::RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::
 
 auto UdpDynMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
   while (!_Service.value()._Stop.IsTriggered()) {
-    Packet packet;
+    Packet packet(Packet::kCapacity, _ReadHeadroom);
     boost::asio::ip::udp::endpoint peer;
 
     auto [err, bytes_transferred] = co_await _Socket.async_receive_from(boost::asio::mutable_buffer(packet), peer,

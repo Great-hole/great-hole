@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <expected>
 #include <map>
 #include <memory>
@@ -18,6 +20,8 @@ namespace gh {
 
 class UdpMux : public RpcServiceBase, public ResolveFor {
 public:
+  static constexpr std::size_t kHeaderSize = sizeof(uint8_t);
+
   class Channel;
 
   explicit UdpMux(boost::asio::any_io_executor executor);
@@ -35,10 +39,16 @@ public:
   auto GetProtocol() -> Protocol override { return Protocol::Udp; }
 
   auto CreateChannel(uint8_t id) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
-  auto CreateChannel(uint8_t id, std::shared_ptr<ResolverEndpoint> peer) -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
+  auto CreateChannel(uint8_t id, std::shared_ptr<ResolverEndpoint> peer)
+      -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
   auto RemoveChannel(uint8_t id) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(uint8_t id, Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void BumpReadHeadroom(std::size_t required) {
+    const std::size_t extra = required > kHeaderSize ? required - kHeaderSize : 0;
+    _ReadHeadroom = std::max(_ReadHeadroom, extra);
+  }
+  [[nodiscard]] auto GetReadHeadroom() const -> std::size_t { return _ReadHeadroom; }
 
 protected:
   auto GetName() const -> std::string override;
@@ -53,6 +63,7 @@ private:
   boost::asio::ip::udp::endpoint _Local;
   std::map<uint8_t, std::shared_ptr<Channel>> _Channels;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  std::size_t _ReadHeadroom = 0;
 };
 
 class UdpMux::Channel : public Endpoint {
@@ -66,7 +77,9 @@ public:
   Channel(Channel&&) = delete;
   auto operator=(Channel&&) -> Channel& = delete;
 
-  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return sizeof(uint8_t); }
+  [[nodiscard]] auto GetProvidedHeadroom() const -> std::size_t override { return kHeaderSize; }
+  void SetReadHeadroom(std::size_t headroom) override { _Parent.BumpReadHeadroom(headroom); }
+  [[nodiscard]] auto GetRequiredHeadroom() const -> std::size_t override { return kHeaderSize; }
   auto Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode> override;
 

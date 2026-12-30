@@ -133,7 +133,7 @@ auto UdpMux::RemoveChannel(uint8_t id) -> Omni::Fiber::Coroutine<void> {
 
 auto UdpMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
   while (!_Service.value()._Stop.IsTriggered()) {
-    Packet p;
+    Packet p(Packet::kCapacity, _ReadHeadroom);
     boost::asio::ip::udp::endpoint peer;
 
     auto [err, bytes_transferred] =
@@ -231,7 +231,9 @@ auto UdpMux::Channel::Read(Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<Error
                                      if (data.has_value()) {
                                        auto& inner = data.value();
                                        if (inner.has_value()) {
+                                         const auto requiredHeadroom = p.FrontSpace();
                                          p = std::move(inner.value());
+                                         p.EnsureFrontSpace(requiredHeadroom);
                                          return ErrorCode{};
                                        } else {
                                          return inner.error();

@@ -6,15 +6,14 @@
 
 #include <boost/log/trivial.hpp>
 
+#include "PacketConstraint.hpp"
 #include "PipelineUsageCounter.hpp"
 
 namespace gh {
 
-EndpointNode::EndpointNode(std::shared_ptr<Endpoint> endpoint, std::string name, std::size_t availableReadHeadroom)
+EndpointNode::EndpointNode(gsl::not_null<std::shared_ptr<Endpoint>> endpoint, std::string name)
     : _Endpoint(std::move(endpoint)),
-      _Name(name.empty() ? std::format("EndpointNode[{}]", _Endpoint ? _Endpoint->GetName() : "null")
-                         : std::move(name)),
-      _AvailableReadHeadroom(availableReadHeadroom) {}
+      _Name(name.empty() ? std::format("EndpointNode[{}]", _Endpoint->GetName()) : std::move(name)) {}
 
 auto EndpointNode::GetDownstreamEdges() const -> std::vector<PipelineEdgeInfo> {
   if (auto edge = MakePipelineEdge(_ReadTarget); edge.has_value()) {
@@ -28,14 +27,14 @@ auto EndpointNode::TranslateForwardConstraint(const std::optional<ConstraintBox>
     -> std::expected<ConstraintBox, ErrorCode> {
   return ConstraintBox::Make<Packet>(PacketConstraint{
       .RequiredHeadroom = 0,
-      .AvailableHeadroom = _AvailableReadHeadroom,
+      .GuaranteedHeadroom = _Endpoint->GetProvidedHeadroom(),
   });
 }
 
 auto EndpointNode::OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge*/, const ConstraintBox& constraint)
     -> ErrorCode {
   if (const auto* pktConstraint = constraint.TryGet<Packet>(); pktConstraint != nullptr) {
-    BumpReadHeadroom(pktConstraint->RequiredHeadroom);
+    BumpPipelinePacketHeadroom(pktConstraint->RequiredHeadroom);
   }
   return ErrorCode{};
 }
@@ -54,11 +53,7 @@ auto EndpointNode::OutputSink::GetRequiredInputConstraint(std::type_index inputT
   if (inputType != std::type_index(typeid(Packet))) {
     return std::nullopt;
   }
-  auto endpoint = _Owner->_Endpoint;
-  if (!endpoint) {
-    return std::nullopt;
-  }
-  auto required = endpoint->GetRequiredHeadroom();
+  auto required = _Owner->_Endpoint->GetRequiredHeadroom();
   if (required == 0) {
     return std::nullopt;
   }
@@ -67,9 +62,6 @@ auto EndpointNode::OutputSink::GetRequiredInputConstraint(std::type_index inputT
 
 auto EndpointNode::OutputSink::Push(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> {
   auto endpoint = _Owner->_Endpoint;
-  if (!endpoint) {
-    co_return Error(AppErrorCategory::kEndOfStream);
-  }
   auto errWrite = co_await endpoint->Write(packet, cancel);
   if (errWrite) {
     if (errWrite == Error(AppErrorCategory::kOperationAborted) || errWrite == Error(AppErrorCategory::kEndOfStream)) {
@@ -88,9 +80,6 @@ auto EndpointNode::OutputSink::Push(Packet& packet, Cancel& cancel) -> Omni::Fib
 
 auto EndpointNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
   auto endpoint = _Endpoint;
-  if (!endpoint) {
-    co_return;
-  }
 
   struct ActivePipelineGuard {
     PipelineUsageCounter& Counter;
@@ -102,7 +91,7 @@ auto EndpointNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
   bool hitEof = false;
 
   while (!stop.IsTriggered()) {
-    Packet p(Packet::kCapacity, _ReadHeadroom.load(std::memory_order_relaxed));
+    Packet p(Packet::kCapacity, _PipelinePacketHeadroom);
     auto errRead = co_await endpoint->Read(p, stop);
     if (errRead) {
       if (errRead == Error(AppErrorCategory::kOperationAborted)) {

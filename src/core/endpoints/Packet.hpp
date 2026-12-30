@@ -52,6 +52,18 @@ public:
   [[nodiscard]] auto FrontSpace() const -> std::size_t { return _Offset; }
   [[nodiscard]] auto BackSpace() const -> std::size_t { return _Data.capacity() - _Offset - _Length; }
 
+  void EnsureFrontSpace(std::size_t required) {
+    if (FrontSpace() >= required) {
+      return;
+    }
+    Packet padded(_Length, required);
+    std::ranges::copy(Data(), padded.Data().begin());
+    if (HasMark()) {
+      padded.SetMark(_Mark);
+    }
+    *this = std::move(padded);
+  }
+
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
   auto Data() -> std::span<uint8_t> { return {_Data.data() + _Offset, _Length}; }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)

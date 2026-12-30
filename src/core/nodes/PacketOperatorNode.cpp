@@ -23,16 +23,6 @@
 
 namespace gh {
 
-namespace {
-
-void BumpAtomicMax(std::atomic<std::size_t>& target, std::size_t required) {
-  auto current = target.load(std::memory_order_relaxed);
-  while (required > current && !target.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
-  }
-}
-
-} // namespace
-
 PacketOperatorNode::PacketOperatorNode(std::string name, std::shared_ptr<PacketOperator> op,
                                        boost::asio::any_io_executor executor,
                                        std::shared_ptr<PipelineSink<Packet>> output)
@@ -63,9 +53,9 @@ auto PacketOperatorNode::TranslateBackwardConstraint(const PipelineEdgeInfo& /*o
 auto PacketOperatorNode::OnResolvedOutputConstraint(const PipelineEdgeInfo& /*outEdge*/,
                                                     const ConstraintBox& constraint) -> ErrorCode {
   if (const auto* pkt = constraint.TryGet<Packet>(); pkt != nullptr) {
-    BumpAtomicMax(_OutHeadroom, pkt->RequiredHeadroom);
+    _OutHeadroom = std::max(_OutHeadroom, pkt->RequiredHeadroom);
     if (_Operator) {
-      _Operator->SetOutputHeadroom(_OutHeadroom.load(std::memory_order_relaxed));
+      _Operator->SetOutputHeadroom(_OutHeadroom);
     }
   }
   return ErrorCode{};
@@ -111,7 +101,7 @@ auto PacketOperatorNode::ForwardPackets(const std::string& callerName, PacketOpe
   if (!output) {
     co_return ErrorCode{};
   }
-  const PacketConstraint outConstraint{.RequiredHeadroom = _OutHeadroom.load(std::memory_order_relaxed)};
+  const PacketConstraint outConstraint{.RequiredHeadroom = _OutHeadroom};
   for (auto& outPkt : packets) {
     if (cancel.IsTriggered()) {
       co_return Error(AppErrorCategory::kOperationAborted);

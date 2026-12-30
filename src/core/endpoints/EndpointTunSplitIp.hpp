@@ -1,6 +1,6 @@
 #pragma once
 
-#include <atomic>
+#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -36,12 +36,8 @@ public:
       -> Omni::Fiber::Coroutine<std::shared_ptr<Channel>>;
   auto RemoveChannel(std::shared_ptr<Channel> channel) -> Omni::Fiber::Coroutine<void>;
 
-  void BumpReadHeadroom(std::size_t required) {
-    auto current = _ReadHeadroom.load(std::memory_order_relaxed);
-    while (required > current &&
-           !_ReadHeadroom.compare_exchange_weak(current, required, std::memory_order_relaxed)) {
-    }
-  }
+  void BumpReadHeadroom(std::size_t required) { _ReadHeadroom = std::max(_ReadHeadroom, required); }
+  [[nodiscard]] auto GetReadHeadroom() const -> std::size_t { return _ReadHeadroom; }
 
   auto GetName() const -> std::string override;
 
@@ -61,7 +57,7 @@ private:
   const std::string _TunName;
   std::map<boost::asio::ip::address_v6, std::shared_ptr<Channel>> _Channels;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
-  std::atomic<std::size_t> _ReadHeadroom{0};
+  std::size_t _ReadHeadroom = 0;
 };
 
 class EndpointTunSplitIp::Channel : public Endpoint {

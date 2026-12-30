@@ -42,6 +42,10 @@ template <> struct MessageTraits<IntMsg> {
     return {.MinCap = std::max(lhs.MinCap, rhs.MinCap), .MaxCap = std::min(lhs.MaxCap, rhs.MaxCap)};
   }
 
+  static auto Resolve(const Constraint& forward, const Constraint& backward) -> Constraint {
+    return {.MinCap = std::max(forward.MinCap, backward.MinCap), .MaxCap = std::min(forward.MaxCap, backward.MaxCap)};
+  }
+
   static auto IsSatisfiable(const Constraint& c) -> ErrorCode {
     if (c.MaxCap < c.MinCap) {
       return std::make_error_code(std::errc::value_too_large);

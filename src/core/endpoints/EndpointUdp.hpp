@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <expected>
 #include <map>
 #include <memory>
@@ -38,6 +40,8 @@ public:
   auto RemoveChannel(boost::asio::ip::udp::endpoint const& peer) -> Omni::Fiber::Coroutine<void>;
   auto WriteTo(boost::asio::ip::udp::endpoint const& peer, Packet& p, Cancel& c) -> Omni::Fiber::Coroutine<ErrorCode>;
   auto LocalEndpoint() const -> boost::asio::ip::udp::endpoint { return _Socket.local_endpoint(); }
+  void BumpReadHeadroom(std::size_t required) { _ReadHeadroom = std::max(_ReadHeadroom, required); }
+  [[nodiscard]] auto GetReadHeadroom() const -> std::size_t { return _ReadHeadroom; }
 
 protected:
   auto GetName() const -> std::string override;
@@ -52,6 +56,7 @@ private:
   boost::asio::ip::udp::endpoint _Local;
   std::map<boost::asio::ip::udp::endpoint, std::shared_ptr<UdpChannel>> _Channels;
   std::shared_ptr<Omni::Fiber::Fiber> _ReadLoopFiber;
+  std::size_t _ReadHeadroom = 0;
 };
 
 class Udp::UdpChannel : public Endpoint {
@@ -64,6 +69,7 @@ public:
   UdpChannel(UdpChannel&&) = delete;
   auto operator=(UdpChannel&&) -> UdpChannel& = delete;
 
+  void SetReadHeadroom(std::size_t headroom) override { _Parent.BumpReadHeadroom(headroom); }
   auto Read(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& p, Cancel&) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
