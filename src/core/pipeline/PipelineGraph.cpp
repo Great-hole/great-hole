@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <queue>
+#include <ranges>
 #include <set>
 #include <system_error>
 #include <typeindex>
@@ -100,10 +101,7 @@ auto PipelineGraph::AttachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
     }
     co_return co_await SpawnWorkerOnControlFiber(worker);
   });
-  if (!res.has_value()) {
-    co_return Error(AppErrorCategory::kOperationAborted);
-  }
-  co_return res.value();
+  co_return res.value_or(Error(AppErrorCategory::kOperationAborted));
 }
 
 auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omni::Fiber::Coroutine<ErrorCode> {
@@ -119,13 +117,11 @@ auto PipelineGraph::DetachWorker(std::shared_ptr<GraphWorkerNode> worker) -> Omn
     worker->OnDetached();
     co_return err;
   });
-  if (!res.has_value()) {
-    co_return Error(AppErrorCategory::kOperationAborted);
-  }
-  co_return res.value();
+  co_return res.value_or(Error(AppErrorCategory::kOperationAborted));
 }
 
-auto PipelineGraph::RestartWorker(std::shared_ptr<GraphWorkerNode> worker, std::function<void()> onStopped)
+auto PipelineGraph::RestartWorker(std::shared_ptr<GraphWorkerNode> worker,
+                                  Omni::Fiber::move_only_function<void()> onStopped)
     -> Omni::Fiber::Coroutine<ErrorCode> {
   if (_State != State::kRunning) {
     co_return Error(AppErrorCategory::kOperationAborted);
@@ -134,7 +130,7 @@ auto PipelineGraph::RestartWorker(std::shared_ptr<GraphWorkerNode> worker, std::
     co_return std::make_error_code(std::errc::invalid_argument);
   }
   auto res = co_await RunInService([this, worker = std::move(worker),
-                                    onStopped = std::move(onStopped)]() -> Omni::Fiber::Coroutine<ErrorCode> {
+                                    onStopped = std::move(onStopped)]() mutable -> Omni::Fiber::Coroutine<ErrorCode> {
     co_await StopWorkerOnControlFiber(worker);
     if (onStopped) {
       onStopped();
@@ -146,13 +142,10 @@ auto PipelineGraph::RestartWorker(std::shared_ptr<GraphWorkerNode> worker, std::
     }
     co_return co_await SpawnWorkerOnControlFiber(worker);
   });
-  if (!res.has_value()) {
-    co_return Error(AppErrorCategory::kOperationAborted);
-  }
-  co_return res.value();
+  co_return res.value_or(Error(AppErrorCategory::kOperationAborted));
 }
 
-auto PipelineGraph::RunOnControlFiber(std::function<Omni::Fiber::Coroutine<ErrorCode>()> task)
+auto PipelineGraph::RunOnControlFiber(Omni::Fiber::move_only_function<Omni::Fiber::Coroutine<ErrorCode>()> task)
     -> Omni::Fiber::Coroutine<ErrorCode> {
   if (_State != State::kRunning) {
     co_return Error(AppErrorCategory::kOperationAborted);
@@ -161,11 +154,8 @@ auto PipelineGraph::RunOnControlFiber(std::function<Omni::Fiber::Coroutine<Error
     co_return ErrorCode{};
   }
   auto res = co_await RunInService(
-      [task = std::move(task)]() -> Omni::Fiber::Coroutine<ErrorCode> { co_return co_await task(); });
-  if (!res.has_value()) {
-    co_return Error(AppErrorCategory::kOperationAborted);
-  }
-  co_return res.value();
+      [task = std::move(task)]() mutable -> Omni::Fiber::Coroutine<ErrorCode> { co_return co_await task(); });
+  co_return res.value_or(Error(AppErrorCategory::kOperationAborted));
 }
 
 auto PipelineGraph::ResolveConstraints() -> ErrorCode { return ResolveConstraintsFor(); }
@@ -180,8 +170,8 @@ auto PipelineGraph::ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase
   std::vector<EdgeRecord> edges;
   std::vector<std::shared_ptr<PipelineNodeBase>> nodes;
   std::map<std::shared_ptr<PipelineNodeBase>, std::size_t> nodeIndex;
-  std::map<std::size_t, std::vector<std::size_t>> incoming;
-  std::map<std::size_t, std::vector<std::size_t>> outgoing;
+  std::vector<std::vector<std::size_t>> incoming;
+  std::vector<std::vector<std::size_t>> outgoing;
 
   auto registerNode = [&](const std::shared_ptr<PipelineNodeBase>& node) -> std::size_t {
     if (auto iter = nodeIndex.find(node); iter != nodeIndex.end()) {
@@ -189,6 +179,8 @@ auto PipelineGraph::ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase
     }
     auto idx = nodes.size();
     nodes.push_back(node);
+    incoming.emplace_back();
+    outgoing.emplace_back();
     nodeIndex.emplace(node, idx);
     return idx;
   };
@@ -226,13 +218,10 @@ auto PipelineGraph::ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase
   }
 
   // Kahn's topological sort to detect cycles and order constraint passes.
-  std::vector<std::size_t> inDegree(nodes.size(), 0);
-  for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
-    inDegree[idx] = incoming[idx].size();
-  }
+  auto inDegree = incoming | std::views::transform(&std::vector<std::size_t>::size) | std::ranges::to<std::vector>();
 
   std::queue<std::size_t> ready;
-  for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
+  for (auto idx : std::views::iota(std::size_t{0}, nodes.size())) {
     if (inDegree[idx] == 0) {
       ready.push(idx);
     }
@@ -298,8 +287,7 @@ auto PipelineGraph::ResolveConstraintsFor(const std::shared_ptr<PipelineNodeBase
   }
 
   // Backward pass (consumer -> producer).
-  for (auto iter = topoOrder.rbegin(); iter != topoOrder.rend(); ++iter) {
-    auto curIdx = *iter;
+  for (auto curIdx : topoOrder | std::views::reverse) {
     const auto& node = nodes[curIdx];
     for (auto inEdgeId : incoming[curIdx]) {
       auto inputType = edges[inEdgeId].Info.MessageType;

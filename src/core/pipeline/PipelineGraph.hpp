@@ -1,6 +1,5 @@
 #pragma once
 
-#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -10,6 +9,7 @@
 #include "ErrorCode.hpp"
 #include "Fiber.hpp"
 #include "InterfaceCommonTypes.hpp"
+#include "MoveOnlyFunction.hpp"
 #include "PipelineNode.hpp"
 #include "RpcServiceBase.hpp"
 
@@ -36,12 +36,13 @@ public:
 
   // Stops a worker on the control fiber, runs an optional mutation callback while stopped,
   // re-resolves constraints, and respawns the worker.
-  auto RestartWorker(std::shared_ptr<GraphWorkerNode> worker, std::function<void()> onStopped = {})
+  auto RestartWorker(std::shared_ptr<GraphWorkerNode> worker, Omni::Fiber::move_only_function<void()> onStopped = {})
       -> Omni::Fiber::Coroutine<ErrorCode>;
 
   // Executes a control-plane task on PipelineGraph's own worker fiber (useful for
   // starting/stopping ServiceBase-owned resources migrated from arbitrary caller fibers).
-  auto RunOnControlFiber(std::function<Omni::Fiber::Coroutine<ErrorCode>()> task) -> Omni::Fiber::Coroutine<ErrorCode>;
+  auto RunOnControlFiber(Omni::Fiber::move_only_function<Omni::Fiber::Coroutine<ErrorCode>()> task)
+      -> Omni::Fiber::Coroutine<ErrorCode>;
 
   // Runs forward + backward constraint propagation over the active DAG, checks
   // satisfiability, rejects cycles, and commits resolved constraints to nodes.
