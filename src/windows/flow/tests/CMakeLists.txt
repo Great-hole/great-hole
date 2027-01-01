@@ -3,12 +3,12 @@ include(GoogleTest)
 # Create the test executable
 add_executable(flow_sniffer_test
   TestWinDivertFlowSniffer.cpp
-  ../../../core/windows/tests/FakeWinDivert.cpp
+  ../../../core/endpoints/windows/tests/FakeWinDivert.cpp
 )
 
 target_include_directories(flow_sniffer_test PRIVATE
   "${windivert_SOURCE_DIR}/include"
-  "${CMAKE_CURRENT_SOURCE_DIR}/../../../core/windows/tests"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../core/endpoints/windows/tests"
 )
 
 target_link_libraries(flow_sniffer_test PRIVATE

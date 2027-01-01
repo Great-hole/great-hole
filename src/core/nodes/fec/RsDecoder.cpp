@@ -21,7 +21,8 @@
 
 namespace gh {
 
-RsDecoder::RsDecoder(gsl::not_null<std::shared_ptr<FecSession>> session) : _Session(std::move(session)) {
+RsDecoder::RsDecoder(gsl::not_null<std::shared_ptr<FecSession>> session)
+    : _Session(std::move(session)), _RsSrcs(kRsSrcSlots), _RsRepairs(kRsRepairSlots) {
   _ActiveRepairSlots.reserve(64);
   _RepairBufPool.reserve(kMaxRepairPool);
 }

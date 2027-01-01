@@ -82,6 +82,8 @@ if(WIN32)
   add_compile_definitions(UNICODE _UNICODE)
   add_compile_definitions(_WIN32_WINNT=0x0A00)
   add_compile_definitions(WIN32_LEAN_AND_MEAN)
+  add_compile_definitions(NOMINMAX)
+
   add_compile_definitions(BOOST_USE_WINAPI_VERSION=0x0A00)
   add_compile_definitions(BOOST_USE_WINAPI_FAMILY=BOOST_WINAPI_VERSION_WIN10)
   add_compile_definitions(BOOST_USE_WINDOWS_H)

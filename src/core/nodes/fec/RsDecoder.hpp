@@ -75,8 +75,8 @@ private:
 
   gsl::not_null<std::shared_ptr<FecSession>> _Session;
 
-  std::array<RsSrcSlot, kRsSrcSlots> _RsSrcs{};
-  std::array<RsRepairSlot, kRsRepairSlots> _RsRepairs{};
+  std::vector<RsSrcSlot> _RsSrcs;
+  std::vector<RsRepairSlot> _RsRepairs;
   std::vector<uint32_t> _ActiveRepairSlots;
   std::vector<std::vector<uint8_t>> _RepairBufPool;
   std::optional<TimePoint> _LastCleanupTick;

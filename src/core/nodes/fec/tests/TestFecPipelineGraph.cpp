@@ -350,6 +350,18 @@ TEST(FecPipelineGraphTest, BidirectionalRecoveryUnderBurstLossWithXorAndGraphSna
   EXPECT_TRUE(testPassed);
 }
 
+class DropSecondPacketFilter final : public Filter {
+public:
+  auto Pipe(Packet& /*pkt*/, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
+    ++Count;
+    if (Count == 2U) {
+      co_return Error(AppMinorErrorCategory::kPacketDropped);
+    }
+    co_return ErrorCode{};
+  }
+  uint32_t Count = 0;
+};
+
 TEST(FecPipelineGraphTest, PartialBatchTimeoutFlushAndReorderHoldbackReleaseViaTimeTravel) {
   boost::asio::io_context ioCtx;
   AsioWarpListener warpListener(ioCtx);
@@ -389,17 +401,6 @@ TEST(FecPipelineGraphTest, PartialBatchTimeoutFlushAndReorderHoldbackReleaseViaT
     auto rxWireNode = std::make_shared<EndpointNode>(rxWireEp, "rx_wire_node");
     auto dstNode = std::make_shared<EndpointNode>(dstEp, "dst_node");
 
-    class DropSecondPacketFilter final : public Filter {
-    public:
-      auto Pipe(Packet& /*pkt*/, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
-        ++Count;
-        if (Count == 2U) {
-          co_return Error(AppMinorErrorCategory::kPacketDropped);
-        }
-        co_return ErrorCode{};
-      }
-      uint32_t Count = 0;
-    };
     auto dropSecond = std::make_shared<DropSecondPacketFilter>();
     auto dropNode = std::make_shared<FilterNode>("drop_second", dropSecond, txWireNode->GetOutputSink());
 
