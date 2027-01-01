@@ -593,35 +593,116 @@ TEST(UdpDynMuxTest, IncompatibleVersionNegotiation) {
     badInit[23] = 0;
     badInit[24] = 0;
 
-    // Send it to the server
-    co_await rawSocket.async_send_to(boost::asio::buffer(badInit), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    // Send incompatible INITIATE_REQ twice to verify the channel stays alive and its control pipe remains open.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      co_await rawSocket.async_send_to(boost::asio::buffer(badInit), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
 
-    // Receive the expected response
-    std::array<uint8_t, 100> rxBuf{};
-    udp::endpoint sender;
-    auto [recvErr, bytes] =
-        co_await rawSocket.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
-    EXPECT_FALSE(recvErr);
-    EXPECT_EQ(bytes, 23); // INITIATE_FAIL size is 23 bytes
-    EXPECT_EQ(rxBuf[0], 0);
-    EXPECT_EQ(rxBuf[1], 0);
-    EXPECT_EQ(rxBuf[2], static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateFail));
-    EXPECT_EQ(rxBuf[19], UdpDynMuxProto::kMajorVersion);               // Major Version
-    EXPECT_EQ(rxBuf[20], UdpDynMuxProto::kMinorVersion);               // Minor Version
-    EXPECT_EQ(rxBuf[21], (UdpDynMuxProto::kPatchVersion >> 8) & 0xff); // Patch Version MSB
-    EXPECT_EQ(rxBuf[22], UdpDynMuxProto::kPatchVersion & 0xff);        // Patch Version LSB
+      std::array<uint8_t, 100> rxBuf{};
+      udp::endpoint sender;
+      auto [recvErr, bytes] =
+          co_await rawSocket.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+      EXPECT_FALSE(recvErr);
+      EXPECT_EQ(bytes, 23); // INITIATE_FAIL size is 23 bytes
+      EXPECT_EQ(rxBuf[0], 0);
+      EXPECT_EQ(rxBuf[1], 0);
+      EXPECT_EQ(rxBuf[2], static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateFail));
+      EXPECT_EQ(rxBuf[19], UdpDynMuxProto::kMajorVersion);               // Major Version
+      EXPECT_EQ(rxBuf[20], UdpDynMuxProto::kMinorVersion);               // Minor Version
+      EXPECT_EQ(rxBuf[21], (UdpDynMuxProto::kPatchVersion >> 8) & 0xff); // Patch Version MSB
+      EXPECT_EQ(rxBuf[22], UdpDynMuxProto::kPatchVersion & 0xff);        // Patch Version LSB
 
-    // The channel should stop because of incompatible version.
-    // Wait for the channel to transition to kFinished.
-    boost::asio::steady_timer waitTimer2(io.get_executor());
+      EXPECT_EQ(ch->GetState(), ServiceBase::State::kRunning);
+      EXPECT_EQ(ch->GetChannelState(), UdpDynMux::Channel::State::kNegotiating);
+    }
+
+    // Sending INITIATE_FAIL to the channel must also keep it alive in kNegotiating.
+    std::array<uint8_t, 23> initFail{};
+    initFail[0] = 0;
+    initFail[1] = 0;
+    initFail[2] = static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateFail);
+    std::copy(psk.begin(), psk.end(), initFail.begin() + 3);
+    initFail[19] = 99;
+    initFail[20] = 0;
+    initFail[21] = 0;
+    initFail[22] = 0;
+    co_await rawSocket.async_send_to(boost::asio::buffer(initFail), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+
+    // A compatible client with the same PSK should subsequently be able to establish the channel.
+    uint16_t clientRxId = 4321;
+    std::array<uint8_t, 25> goodInit{};
+    goodInit[0] = 0;
+    goodInit[1] = 0;
+    goodInit[2] = static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateReq);
+    std::copy(psk.begin(), psk.end(), goodInit.begin() + 3);
+    goodInit[19] = (clientRxId >> 8) & 0xff;
+    goodInit[20] = clientRxId & 0xff;
+    goodInit[21] = UdpDynMuxProto::kMajorVersion;
+    goodInit[22] = UdpDynMuxProto::kMinorVersion;
+    goodInit[23] = (UdpDynMuxProto::kPatchVersion >> 8) & 0xff;
+    goodInit[24] = UdpDynMuxProto::kPatchVersion & 0xff;
+    co_await rawSocket.async_send_to(boost::asio::buffer(goodInit), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+
+    // Expect server's INITIATE_ACK and INITIATE_REQ (in either order)
+    bool gotAck = false;
+    bool gotReq = false;
+    for (int i = 0; i < 2; ++i) {
+      std::array<uint8_t, 100> rxBuf{};
+      udp::endpoint sender;
+      auto [recvErr, bytes] =
+          co_await rawSocket.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+      EXPECT_FALSE(recvErr);
+      if (rxBuf[2] == static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateAck)) {
+        EXPECT_EQ(bytes, 27);
+        gotAck = true;
+      } else if (rxBuf[2] == static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateReq)) {
+        EXPECT_EQ(bytes, 25);
+        gotReq = true;
+      }
+    }
+    EXPECT_TRUE(gotAck);
+    EXPECT_TRUE(gotReq);
+
+    // Send INITIATE_ACK to bring the server channel to kRunning.
+    uint16_t serverRxId = ch->GetLocalRxId();
+    std::array<uint8_t, 27> goodAck{};
+    goodAck[0] = 0;
+    goodAck[1] = 0;
+    goodAck[2] = static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateAck);
+    std::copy(psk.begin(), psk.end(), goodAck.begin() + 3);
+    goodAck[19] = (clientRxId >> 8) & 0xff;
+    goodAck[20] = clientRxId & 0xff;
+    goodAck[21] = (serverRxId >> 8) & 0xff;
+    goodAck[22] = serverRxId & 0xff;
+    goodAck[23] = UdpDynMuxProto::kMajorVersion;
+    goodAck[24] = UdpDynMuxProto::kMinorVersion;
+    goodAck[25] = (UdpDynMuxProto::kPatchVersion >> 8) & 0xff;
+    goodAck[26] = UdpDynMuxProto::kPatchVersion & 0xff;
+    co_await rawSocket.async_send_to(boost::asio::buffer(goodAck), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+
+    boost::asio::steady_timer waitTimer(io.get_executor());
     for (int i = 0; i < 50; ++i) {
-      if (ch->GetState() == ServiceBase::State::kFinished || ch->GetState() == ServiceBase::State::kError) {
+      if (ch->GetChannelState() == UdpDynMux::Channel::State::kRunning) {
         break;
       }
-      waitTimer2.expires_after(std::chrono::milliseconds(10));
-      co_await waitTimer2.async_wait(Omni::Fiber::AsioUseFiber);
+      waitTimer.expires_after(std::chrono::milliseconds(10));
+      co_await waitTimer.async_wait(Omni::Fiber::AsioUseFiber);
     }
-    EXPECT_EQ(ch->GetState(), ServiceBase::State::kFinished);
+    EXPECT_EQ(ch->GetState(), ServiceBase::State::kRunning);
+    EXPECT_EQ(ch->GetChannelState(), UdpDynMux::Channel::State::kRunning);
+
+    // An incompatible INITIATE_REQ while running must reply INITIATE_FAIL without disrupting the running channel.
+    co_await rawSocket.async_send_to(boost::asio::buffer(badInit), dev->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    {
+      std::array<uint8_t, 100> rxBuf{};
+      udp::endpoint sender;
+      auto [recvErr, bytes] =
+          co_await rawSocket.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+      EXPECT_FALSE(recvErr);
+      EXPECT_EQ(bytes, 23);
+      EXPECT_EQ(rxBuf[2], static_cast<uint8_t>(UdpDynMuxProto::MsgType::kInitiateFail));
+    }
+    EXPECT_EQ(ch->GetState(), ServiceBase::State::kRunning);
+    EXPECT_EQ(ch->GetChannelState(), UdpDynMux::Channel::State::kRunning);
 
     co_await dev->Stop();
     co_await current.WaitAll();

@@ -266,7 +266,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                             "{} received incompatible INITIATE_REQ: version {}.{}.{} (expected: {}.{}.x)", GetName(),
                             major, minor, patch, kMajorVersion, kMinorVersion);
                         co_await _Parent.SendControlInitiateFail(peer, psk);
-                        co_return State::kStopping;
+                        co_return _State;
                       }
                       if (rxId == 0) {
                         BOOST_LOG_TRIVIAL(warning)
@@ -312,7 +312,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                             "{} received incompatible INITIATE_ACK: version {}.{}.{} (expected: {}.{}.x)", GetName(),
                             major, minor, patch, kMajorVersion, kMinorVersion);
                         co_await _Parent.SendControlInitiateFail(peer, psk);
-                        co_return State::kStopping;
+                        co_return _State;
                       }
                       if (rxId == 0 || peerRxId == 0) {
                         BOOST_LOG_TRIVIAL(warning)
@@ -352,9 +352,9 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                   return [&](auto /*psk*/, auto major, auto minor, auto patch) -> auto {
                     return [this, &peer, major, minor, patch] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                       BOOST_LOG_TRIVIAL(warning)
-                          << std::format("{} received INITIATE_FAIL from peer {} version {}.{}.{}, closing channel",
-                                         GetName(), boost::lexical_cast<std::string>(peer), major, minor, patch);
-                      co_return State::kStopping;
+                          << std::format("{} received INITIATE_FAIL from peer {} version {}.{}.{}", GetName(),
+                                         boost::lexical_cast<std::string>(peer), major, minor, patch);
+                      co_return _State;
                     };
                   };
                 },
