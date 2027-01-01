@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <tuple>
 
 #include <boost/asio.hpp>
 
@@ -122,8 +124,6 @@ private:
       -> Omni::Fiber::Coroutine<void>;
   auto SendControlKeepalive(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk, uint8_t flags)
       -> Omni::Fiber::Coroutine<void>;
-  auto SendControlInvalidPsk(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk)
-      -> Omni::Fiber::Coroutine<void>;
   auto SendControlInvalidChannel(const boost::asio::ip::udp::endpoint& peer, uint16_t channelId)
       -> Omni::Fiber::Coroutine<void>;
   auto SendControlInvalidAddress(const boost::asio::ip::udp::endpoint& peer, uint16_t channelId)
@@ -168,6 +168,7 @@ public:
   auto GetRemoteRxId() const -> uint16_t { return _RemoteRxId; }
   auto GetRoundTripTime() const -> std::chrono::milliseconds { return _RoundTripTime; }
   auto GetChannelState() const -> State { return _State; }
+  auto GetPeer() const -> std::optional<boost::asio::ip::udp::endpoint> { return _Peer; }
 
   [[nodiscard]] auto GetProvidedHeadroom() const -> std::size_t override { return kHeaderSize; }
   void SetReadHeadroom(std::size_t headroom) override { _Parent.BumpReadHeadroom(headroom); }
@@ -189,6 +190,7 @@ private:
   std::chrono::steady_clock::time_point _LastPingSentTime;
   std::chrono::steady_clock::time_point _NextKeepaliveSilentTime;
   std::chrono::steady_clock::time_point _NextKeepaliveTime;
+  bool _AwaitingPong = false;
   Omni::Fiber::Pipe<Packet> _DataPacket;
   Omni::Fiber::Pipe<std::tuple<boost::asio::ip::udp::endpoint, Packet>> _ControlPacket;
   std::chrono::milliseconds _RoundTripTime{0};
@@ -201,13 +203,19 @@ private:
   auto DoWorkRunning() -> Omni::Fiber::Coroutine<State>;
   auto HandleControlPacket(boost::asio::ip::udp::endpoint, Packet&)
       -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State>;
-  void AdjustKeepaliveTimers(std::chrono::steady_clock::time_point now) {
-    _LastPingSentTime = now;
-    _NextKeepaliveSilentTime = now + MinKeepaliveInterval;
+
+  auto RandomKeepaliveInterval() -> std::chrono::seconds {
     std::uniform_int_distribution<long long> dist(
         std::chrono::duration_cast<std::chrono::seconds>(MinKeepaliveInterval).count(),
         std::chrono::duration_cast<std::chrono::seconds>(MaxKeepaliveInterval).count());
-    _NextKeepaliveTime = now + std::chrono::seconds(dist(_Parent._Prng));
+    return std::chrono::seconds(dist(_Parent._Prng));
+  }
+
+  void AdjustKeepaliveTimers(std::chrono::steady_clock::time_point now) {
+    _LastPingSentTime = now;
+    _AwaitingPong = true;
+    _NextKeepaliveSilentTime = now + MinKeepaliveInterval;
+    _NextKeepaliveTime = now + RandomKeepaliveInterval();
   }
 };
 

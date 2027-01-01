@@ -21,7 +21,6 @@ enum class MsgType : uint8_t {
   kInitiateFail = 0x02,
   kKeepalive = 0x03,
   kInitiateAck = 0x04,
-  kInvalidPsk = 0x09,
   kInvalidChannel = 0x0a,
   kInvalidAddress = 0x0b
 };
@@ -54,7 +53,6 @@ using PacketInitiateAck =
 using PacketInitiateFail =
     PacketComponentContainer<std::tuple<FieldPsk, FieldMajor, FieldMinor, FieldPatch>, PacketComponentEnd>;
 using PacketKeepalive = PacketComponentContainer<std::tuple<FieldPsk, FieldKeepaliveFlag>, PacketComponentEnd>;
-using PacketInvalidPsk = PacketComponentContainer<std::tuple<FieldPsk>, PacketComponentEnd>;
 using PacketInvalidChannel = PacketComponentContainer<std::tuple<FieldChannel>, PacketComponentEnd>;
 using PacketInvalidAddress = PacketComponentContainer<std::tuple<FieldChannel>, PacketComponentEnd>;
 
@@ -63,7 +61,6 @@ using PacketControl =
                                       PacketComponentEnumMapEntry<MsgType::kInitiateAck, PacketInitiateAck>,
                                       PacketComponentEnumMapEntry<MsgType::kInitiateFail, PacketInitiateFail>,
                                       PacketComponentEnumMapEntry<MsgType::kKeepalive, PacketKeepalive>,
-                                      PacketComponentEnumMapEntry<MsgType::kInvalidPsk, PacketInvalidPsk>,
                                       PacketComponentEnumMapEntry<MsgType::kInvalidChannel, PacketInvalidChannel>,
                                       PacketComponentEnumMapEntry<MsgType::kInvalidAddress, PacketInvalidAddress>>>;
 

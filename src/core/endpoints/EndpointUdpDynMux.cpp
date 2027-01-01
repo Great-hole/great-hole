@@ -14,6 +14,11 @@
 #include <ranges>
 #include <utility>
 
+#ifdef _WIN32
+#include <mswsock.h>
+#include <winsock2.h>
+#endif
+
 #include <boost/asio/buffer.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
@@ -90,9 +95,24 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
   constexpr auto kInit = std::chrono::milliseconds(1000);
   constexpr auto kStep = std::chrono::milliseconds(2000);
   constexpr auto kMaximum = std::chrono::milliseconds(30000);
+  constexpr uint32_t kMaxNegotiationAttempts = 6;
   auto duration = BackoffTimerDuration(kRandomnessPercent, kInit, kStep, kMaximum);
+  uint32_t attempts = 0;
+
   while (!_Service.value()._Stop.IsTriggered()) {
     if (_Peer.has_value()) {
+      if (attempts >= kMaxNegotiationAttempts) {
+        BOOST_LOG_TRIVIAL(warning) << std::format(
+            "{} negotiation timed out after {} attempts to {}, clearing peer endpoint", GetName(), attempts,
+            boost::lexical_cast<std::string>(_Peer.value()));
+        _Peer = std::nullopt;
+        _RemoteRxId = 0;
+        attempts = 0;
+        duration = BackoffTimerDuration(kRandomnessPercent, kInit, kStep, kMaximum);
+        continue;
+      }
+
+      ++attempts;
       BOOST_LOG_TRIVIAL(info) << std::format("{} negotiating sending initiate_req Local({}@{})", GetName(), _LocalRxId,
                                              boost::lexical_cast<std::string>(_Peer.value()));
       co_await _Parent.SendControlInitiateReq(_Peer.value(), _Psk, _LocalRxId);
@@ -106,7 +126,6 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
                                     [&](auto info) -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                                       assert(info.has_value() && "Pipe should never ends");
                                       auto [peer, packet] = std::move(info.value());
-                                      // FIXME: there are gcc bugs which causes packet object leaks
                                       co_return co_await HandleControlPacket(peer, packet);
                                     }),
             Omni::Fiber::SelectPair(timer.async_wait(_Service.value()._Stop.AsioSlot()()),
@@ -119,6 +138,7 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
         }
       }
     } else if (_PeerResolver) {
+      attempts = 0;
       BOOST_LOG_TRIVIAL(info) << GetName() << " resolver " << _PeerResolver->GetName() << " resolving peer";
       auto res = co_await _PeerResolver->Resolve(_Service.value()._Stop);
       if (res.has_value()) {
@@ -130,6 +150,7 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
                                    << " resolution failed: " << res.error().message();
       }
     } else {
+      attempts = 0;
       BOOST_LOG_TRIVIAL(info) << GetName() << " negotiating waiting for peer endpoint initiate";
       auto [stopped, state] = co_await Omni::Fiber::Select(
           Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(),
@@ -138,7 +159,6 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
                                   [&](auto info) -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                                     assert(info.has_value() && "Pipe should never ends");
                                     auto [peer, packet] = std::move(info.value());
-                                    // FIXME: there are gcc bugs which causes packet object leaks
                                     co_return co_await HandleControlPacket(peer, packet);
                                   }));
       if (state.has_value()) {
@@ -152,6 +172,11 @@ auto UdpDynMux::Channel::DoWorkNegotiating() -> Omni::Fiber::Coroutine<UdpDynMux
 }
 
 auto UdpDynMux::Channel::DoWorkRunning() -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
+  const auto enterNow = std::chrono::steady_clock::now();
+  _AwaitingPong = false;
+  _NextKeepaliveSilentTime = enterNow;
+  _NextKeepaliveTime = enterNow + RandomKeepaliveInterval();
+
   while (!_Service.value()._Stop.IsTriggered()) {
     auto now = std::chrono::steady_clock::now();
     if (now - _LastSeen > KeepaliveTimeout) {
@@ -167,7 +192,8 @@ auto UdpDynMux::Channel::DoWorkRunning() -> Omni::Fiber::Coroutine<UdpDynMux::Ch
     }
 
     boost::asio::steady_timer timer(_Parent._Socket.get_executor());
-    timer.expires_at(_NextKeepaliveTime);
+    const auto timeoutDeadline = _LastSeen + KeepaliveTimeout;
+    timer.expires_at(std::min(_NextKeepaliveTime, timeoutDeadline));
 
     auto [stopped, state, err] = co_await Omni::Fiber::Select(
         Omni::Fiber::SelectPair(_Service.value()._Stop.GetFiberCancelEvent(),
@@ -176,7 +202,6 @@ auto UdpDynMux::Channel::DoWorkRunning() -> Omni::Fiber::Coroutine<UdpDynMux::Ch
                                 [&](auto info) -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                                   assert(info.has_value() && "Pipe should never ends");
                                   auto [peer, packet] = std::move(info.value());
-                                  // FIXME: there are gcc bugs which causes packet object leaks
                                   co_return co_await HandleControlPacket(peer, packet);
                                 }),
         Omni::Fiber::SelectPair(timer.async_wait(_Service.value()._Stop.AsioSlot()()),
@@ -257,7 +282,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                 [&](C<MsgType::kInitiateReq>) -> auto {
                   return [&](auto pskSpan, auto rxId, auto major, auto minor, auto patch) -> auto {
                     UdpDynMux::PskType psk;
-                    std::copy(pskSpan.begin(), pskSpan.end(), psk.begin());
+                    std::ranges::copy(pskSpan, psk.begin());
                     return [this, now, &peer, psk, rxId, major,
                             minor, patch] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                       // Validate version compatibility
@@ -303,7 +328,7 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                 [&](C<MsgType::kInitiateAck>) -> auto {
                   return [&](auto pskSpan, auto rxId, auto peerRxId, auto major, auto minor, auto patch) -> auto {
                     UdpDynMux::PskType psk;
-                    std::copy(pskSpan.begin(), pskSpan.end(), psk.begin());
+                    std::ranges::copy(pskSpan, psk.begin());
                     return [this, now, &peer, psk, rxId, peerRxId, major, minor,
                             patch] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                       // Validate version compatibility
@@ -365,13 +390,16 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                         _LastSeen = now;
 
                         if (flag & KeepaliveFlags::kPong) {
-                          _RoundTripTime =
-                              std::chrono::duration_cast<std::chrono::milliseconds>(now - _LastPingSentTime);
+                          if (_AwaitingPong) {
+                            _RoundTripTime =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(now - _LastPingSentTime);
+                            _AwaitingPong = false;
+                          }
                         }
 
                         if (flag & KeepaliveFlags::kPing) {
                           uint8_t responseFlags = KeepaliveFlags::kPong;
-                          if (now > _NextKeepaliveSilentTime) {
+                          if (now >= _NextKeepaliveSilentTime) {
                             responseFlags |= KeepaliveFlags::kPing;
                             AdjustKeepaliveTimers(now);
                           }
@@ -381,16 +409,6 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                         co_await _Parent.SendControlInvalidAddress(peer, _LocalRxId);
                       }
                       co_return _State;
-                    };
-                  };
-                },
-                [&](C<MsgType::kInvalidPsk>) -> auto {
-                  return [&](auto /*psk*/) -> auto {
-                    return [this] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
-                      BOOST_LOG_TRIVIAL(warning) << GetName() << " received INVALID_PSK, restart channel";
-                      _Peer = std::nullopt;
-                      _RemoteRxId = 0;
-                      co_return State::kNegotiating;
                     };
                   };
                 },
@@ -423,10 +441,10 @@ auto UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer
                   };
                 },
                 [&](MsgType value) -> auto {
-                  return [this, value] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
+                  return [this, &peer, value] -> Omni::Fiber::Coroutine<UdpDynMux::Channel::State> {
                     BOOST_LOG_TRIVIAL(warning)
                         << GetName() << " received Invalid msg type: " << std::to_underlying(value) << " from peer "
-                        << boost::lexical_cast<std::string>(_Peer.value());
+                        << boost::lexical_cast<std::string>(peer);
                     co_return _State;
                   };
                 },
@@ -466,6 +484,12 @@ auto UdpDynMux::DoStart() -> Omni::Fiber::Coroutine<ErrorCode> {
   ErrorCode err;
   try {
     _Socket.open(boost::asio::ip::udp::v6());
+#ifdef _WIN32
+    BOOL newBehavior = FALSE;
+    DWORD bytesReturned = 0;
+    WSAIoctl(_Socket.native_handle(), SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior), nullptr, 0, &bytesReturned,
+             nullptr, nullptr);
+#endif
     _Socket.set_option(boost::asio::ip::v6_only(false));
     _Socket.bind(_Local);
     _Local = _Socket.local_endpoint();
@@ -572,20 +596,19 @@ auto UdpDynMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
     if (err) {
       if (err == boost::asio::error::operation_aborted) {
         BOOST_LOG_TRIVIAL(info) << GetName() << ": read loop cancelled";
-      } else {
-        BOOST_LOG_TRIVIAL(error) << GetName() << ": read error: " << err.message();
-        for (auto& [psk, channel] : _Channels) {
-          if (channel->_State == Channel::State::kRunning) {
-            // TODO: UDP read error, should we notify channels? currently just stop all channels, which will cause all
-            // pending operations to fail with operation_aborted, and upper layer can decide how to handle it (e.g. try
-            // to re-establish channel, or just give up)
-          }
-        }
+        break;
       }
-      break;
+      BOOST_LOG_TRIVIAL(warning) << GetName() << ": transient read error: " << err.message();
+      if (!_Socket.is_open()) {
+        break;
+      }
+      continue;
     }
 
     packet._Length = bytes_transferred;
+    if (bytes_transferred < kHeaderSize) {
+      continue;
+    }
 
     auto channelId = PacketParser<uint16_t, PacketUdpDynMuxPreParser, 0>{packet.Data()}(std::identity{}).Value();
     if (channelId == 0) {
@@ -599,7 +622,7 @@ auto UdpDynMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
                           [&](C<MsgType::kInitiateReq>) -> auto {
                             return [&](auto psk, auto /*rxId*/, auto /*major*/, auto /*minor*/, auto /*patch*/) -> auto {
                               UdpDynMux::PskType pskArr;
-                              std::copy(psk.begin(), psk.end(), pskArr.begin());
+                              std::ranges::copy(psk, pskArr.begin());
                               return std::variant<UdpDynMux::PskType, uint16_t, std::monostate>{pskArr};
                             };
                           },
@@ -607,28 +630,21 @@ auto UdpDynMux::ReadLoop() -> Omni::Fiber::Coroutine<void> {
                             return [&](auto psk, auto /*rxId*/, auto /*peerRxId*/, auto /*major*/, auto /*minor*/,
                                        auto /*patch*/) -> auto {
                               UdpDynMux::PskType pskArr;
-                              std::copy(psk.begin(), psk.end(), pskArr.begin());
+                              std::ranges::copy(psk, pskArr.begin());
                               return std::variant<UdpDynMux::PskType, uint16_t, std::monostate>{pskArr};
                             };
                           },
                           [&](C<MsgType::kInitiateFail>) -> auto {
                             return [&](auto psk, auto /*major*/, auto /*minor*/, auto /*patch*/) -> auto {
                               UdpDynMux::PskType pskArr;
-                              std::copy(psk.begin(), psk.end(), pskArr.begin());
+                              std::ranges::copy(psk, pskArr.begin());
                               return std::variant<UdpDynMux::PskType, uint16_t, std::monostate>{pskArr};
                             };
                           },
                           [&](C<MsgType::kKeepalive>) -> auto {
                             return [&](auto psk, auto /*flag*/) -> auto {
                               UdpDynMux::PskType pskArr;
-                              std::copy(psk.begin(), psk.end(), pskArr.begin());
-                              return std::variant<UdpDynMux::PskType, uint16_t, std::monostate>{pskArr};
-                            };
-                          },
-                          [&](C<MsgType::kInvalidPsk>) -> auto {
-                            return [&](auto psk) -> auto {
-                              UdpDynMux::PskType pskArr;
-                              std::copy(psk.begin(), psk.end(), pskArr.begin());
+                              std::ranges::copy(psk, pskArr.begin());
                               return std::variant<UdpDynMux::PskType, uint16_t, std::monostate>{pskArr};
                             };
                           },
@@ -756,18 +772,6 @@ auto UdpDynMux::SendControlKeepalive(const boost::asio::ip::udp::endpoint& peer,
   auto buf = std::make_shared<std::array<uint8_t, kSize>>();
   PacketBuilder<PacketUdpDynMux, 0> builder(*buf);
   builder(ToC<EnumChannel::kControlChannel>())(ToC<MsgType::kKeepalive>())(std::span<const uint8_t, 16>(psk), flags);
-  co_await _Socket.async_send_to(boost::asio::buffer(*buf), peer, Omni::Fiber::AsioUseFiber);
-}
-
-auto UdpDynMux::SendControlInvalidPsk(const boost::asio::ip::udp::endpoint& peer, const UdpDynMux::PskType& psk)
-    -> Omni::Fiber::Coroutine<void> {
-  if (!CheckRateLimit(peer)) {
-    co_return;
-  }
-  constexpr size_t kSize = 19; // 2 + 1 + 16
-  auto buf = std::make_shared<std::array<uint8_t, kSize>>();
-  PacketBuilder<PacketUdpDynMux, 0> builder(*buf);
-  builder(ToC<EnumChannel::kControlChannel>())(ToC<MsgType::kInvalidPsk>())(std::span<const uint8_t, 16>(psk));
   co_await _Socket.async_send_to(boost::asio::buffer(*buf), peer, Omni::Fiber::AsioUseFiber);
 }
 

@@ -26,7 +26,11 @@ This document describes the internal architecture, concurrency choices, and prot
 
 ### Renegotiation & State Transitions
 
-- **`INVALID_CHANNEL` Reset**: If a running channel receives an `INVALID_CHANNEL` message from its peer, it resets its state to `State::kNegotiating` and clears its remote channel ID.
+- **Socket Hardening**:
+  - `ReadLoop()` drops datagrams shorter than `kHeaderSize` (2 bytes), continues on transient UDP read errors instead of terminating the read loop, and disables `SIO_UDP_CONNRESET` on Windows sockets.
+- **Negotiation Peer Timeout**: In `DoWorkNegotiating()`, after `kMaxNegotiationAttempts` (6) unanswered `INITIATE_REQ` attempts, `_Peer` and `_RemoteRxId` are cleared so resolver-backed clients re-resolve DNS and passive servers stop probing dead peers.
+- **Keepalive & RTT**: Entering `DoWorkRunning()` resets `_AwaitingPong = false`, `_NextKeepaliveSilentTime = now`, and `_NextKeepaliveTime = now + RandomKeepaliveInterval()`. `DoWorkRunning()` arms its timer for `min(_NextKeepaliveTime, _LastSeen + KeepaliveTimeout)` to avoid timeout lag, and RTT is only updated on `kPong` when `_AwaitingPong` is true.
+- **`INVALID_CHANNEL` Reset**: If a running channel receives an `INVALID_CHANNEL` message from its peer, it resets its state to `State::kNegotiating` and clears its remote channel ID and `_Peer`.
 - **Write Verification**: When writing data packets to a channel, the channel verifies that its internal state is `State::kRunning`. Otherwise, it returns `kInvalidPacketSession`.
 - **Explicit `INITIATE_REQ` / `INITIATE_ACK` Handshake (Deadlock & Premature `kRunning` Prevention)**:
   - **Unrepresentable Deadlock**: `DoWorkNegotiating()` only sends `INITIATE_REQ(_LocalRxId)`, which carries no `peerRxId` field at all. A peer unconditionally replies with `INITIATE_ACK(_LocalRxId, rxId)` upon receiving any valid `INITIATE_REQ`, preventing silent deadlocks caused by cached `_RemoteRxId`.
