@@ -127,4 +127,25 @@ foreach ($Variant in $Variants) {
     }
 }
 
+# Copy great-hole.version (generated alongside Version.h for PlatformInterface::GetVersion)
+$DestVersionFile = Join-Path $DestBinDir "great-hole.version"
+$CopiedVersion = $null
+foreach ($Variant in $Variants) {
+    $SrcVersionFile = Join-Path $Variant.BuildDir "src\interface\great-hole.version"
+    if (Test-Path -Path $SrcVersionFile) {
+        $CurrentVersion = Get-Content -Path $SrcVersionFile -Raw
+        if ($null -eq $CopiedVersion) {
+            Write-Host "Copying great-hole.version ($CurrentVersion) to $DestVersionFile..."
+            Copy-Item -Path $SrcVersionFile -Destination $DestVersionFile -Force
+            $CopiedVersion = $CurrentVersion
+        }
+        elseif ($CurrentVersion -ne $CopiedVersion) {
+            throw "Version mismatch across build variants: '$CopiedVersion' vs '$CurrentVersion' ($SrcVersionFile)"
+        }
+    }
+    else {
+        Write-Warning "Version file not found: $SrcVersionFile"
+    }
+}
+
 Write-Host "Sync complete!"

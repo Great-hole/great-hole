@@ -36,7 +36,7 @@ flowchart TD
 | `Interface.hpp`            | Defines `GREAT_HOLE_INTERFACE_API`, declares `PlatformInterface` (inheriting `PlatformInterfaceWin32` on `_WIN32` and `PlatformInterfaceAndroid` on `__ANDROID__`), and declares `CreatePlatform()`. |
 | `Version.h.in`             | CMake template generating `${CMAKE_CURRENT_BINARY_DIR}/Version.h` with `constexpr const char* kVersion`.                                                                                             |
 | `InterfaceVersion.cpp`     | The single translation unit compiled into `great-hole-interface`; defines `PlatformInterface::GetVersion()`.                                                                                         |
-| `CMakeLists.txt`           | Extracts Git version metadata, configures `Version.h`, and defines `great-hole-interface` and `great-hole-interface-asan` static libraries.                                                          |
+| `CMakeLists.txt`           | Extracts Git version metadata, configures `Version.h` and `great-hole.version`, and defines `great-hole-interface` and `great-hole-interface-asan` static libraries.                                 |
 
 ### Conditional Inheritance (`PlatformInterface` / `PlatformInterfaceWin32` / `PlatformInterfaceAndroid`)
 
@@ -96,7 +96,7 @@ In `src/interface/CMakeLists.txt`:
 
 1. At CMake configure time, `execute_process` runs `git describe --tags` in `${CMAKE_SOURCE_DIR}`.
 2. If Git fails or produces an empty string (e.g., shallow clone or source tarball without tags), `GREAT_HOLE_VERSION` defaults to `"unknown"`.
-3. `configure_file` substitutes `@GREAT_HOLE_VERSION@` in `Version.h.in` to generate `${CMAKE_CURRENT_BINARY_DIR}/Version.h`.
+3. `configure_file` substitutes `@GREAT_HOLE_VERSION@` in `Version.h.in` to generate `${CMAKE_CURRENT_BINARY_DIR}/Version.h`, and `file(CONFIGURE ...)` writes the exact same string to `${CMAKE_CURRENT_BINARY_DIR}/great-hole.version`.
 4. Both `${CMAKE_CURRENT_SOURCE_DIR}` and `${CMAKE_CURRENT_BINARY_DIR}` are exported as `PUBLIC` include directories on `great-hole-interface` and `great-hole-interface-asan`.
 
 > [!NOTE]

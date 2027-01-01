@@ -17,6 +17,12 @@ configure_file(
   @ONLY
 )
 
+file(CONFIGURE
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/great-hole.version
+  CONTENT "@GREAT_HOLE_VERSION@"
+  @ONLY
+)
+
 foreach(suffix "" "-asan")
   if(suffix STREQUAL "-asan" AND SKIP_ASAN)
     continue()
