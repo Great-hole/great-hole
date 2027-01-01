@@ -116,6 +116,7 @@ auto WinDivert::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<E
   WINDIVERT_ADDRESS addr = {};
   UINT addrLen = sizeof(addr);
   UINT recvLen = 0;
+  const auto callerHeadroom = packet.FrontSpace();
 
   while (true) {
     if (cancel.IsTriggered()) {
@@ -125,7 +126,7 @@ auto WinDivert::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<E
     ResetEvent(_ReadEvent);
     addrLen = sizeof(addr);
     recvLen = 0;
-    Packet winPacket;
+    Packet winPacket(Packet::kCapacity, std::max(callerHeadroom, _ReadHeadroom));
 
     if (WinDivertRecvEx(_WinDivertHandle, winPacket.Data().data(), static_cast<UINT>(winPacket.Data().size()), &recvLen,
                         0, &addr, &addrLen, &overlapped) == FALSE) {
@@ -181,6 +182,7 @@ auto WinDivert::Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<E
         _PcapWriter->WritePacket(winPacket.Data(), addr.Network.IfIdx, PcapNgWriter::Direction::kOutbound,
                                  PcapNgWriter::PacketType::kOutboundForward);
       }
+      winPacket.EnsureFrontSpace(std::max(callerHeadroom, _ReadHeadroom));
       packet = std::move(winPacket);
       co_return ErrorCode{};
     }

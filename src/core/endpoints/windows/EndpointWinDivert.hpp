@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -40,6 +42,8 @@ public:
   WinDivert(WinDivert&&) = delete;
   auto operator=(WinDivert&&) -> WinDivert& = delete;
 
+  void SetReadHeadroom(std::size_t headroom) override { _ReadHeadroom = std::max(_ReadHeadroom, headroom); }
+  [[nodiscard]] auto GetReadHeadroom() const -> std::size_t { return _ReadHeadroom; }
   auto Read(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
   auto Write(Packet& packet, Cancel& cancel) -> Omni::Fiber::Coroutine<ErrorCode> override;
 
@@ -53,6 +57,7 @@ private:
   const std::string _Name;
   WinDivertRouteCallback& _RouteCallback;
   std::optional<PcapNgWriter> _PcapWriter;
+  std::size_t _ReadHeadroom = 0;
 
   HANDLE _WinDivertHandle = INVALID_HANDLE_VALUE;
   HANDLE _ReadEvent = nullptr;

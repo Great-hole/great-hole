@@ -265,6 +265,7 @@ public:
 
   auto Push(Packet& packet, Cancel& /*cancel*/) -> Omni::Fiber::Coroutine<ErrorCode> override {
     _Received.emplace_back(packet.Data().begin(), packet.Data().end());
+    _FrontSpaces.push_back(packet.FrontSpace());
     if (_Received.size() >= _ExpectedCount && _DoneEvent && !_DoneEvent->IsFired()) {
       _DoneEvent->Fire();
     }
@@ -281,12 +282,14 @@ public:
   }
 
   [[nodiscard]] auto GetReceived() const -> const std::vector<std::vector<uint8_t>>& { return _Received; }
+  [[nodiscard]] auto GetFrontSpaces() const -> const std::vector<std::size_t>& { return _FrontSpaces; }
 
 private:
   std::string _Name;
   ErrorCode _ReturnError;
   std::size_t _RequiredHeadroom = 0;
   std::vector<std::vector<uint8_t>> _Received;
+  std::vector<std::size_t> _FrontSpaces;
   std::size_t _ExpectedCount = 0;
   std::shared_ptr<Omni::Fiber::Event<void>> _DoneEvent;
 };
@@ -1151,6 +1154,58 @@ TEST(PipelineGraphTest, UdpEndpointsPropagateHeadroomAcrossPipelineGraph) {
     EXPECT_FALSE(co_await udpRecv->Stop());
     EXPECT_FALSE(co_await udpSender->Stop());
     co_await current.WaitAll();
+    passed = true;
+    co_return;
+  });
+
+  io.restart();
+  io.run();
+  EXPECT_TRUE(passed);
+}
+
+TEST(PipelineGraphTest, EndpointNodeEnsuresHeadroomForInFlightColdStartPacket) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto ep = std::make_shared<MockQueueEndpoint>("src");
+    EXPECT_FALSE(co_await ep->Start());
+    auto graph = std::make_shared<PipelineGraph>("ColdStartHeadroomGraph");
+    EXPECT_FALSE(co_await graph->Start());
+
+    auto epNode = std::make_shared<EndpointNode>(ep, "srcNode");
+    auto fanOut = std::make_shared<FanOutNode<Packet>>("router");
+    epNode->SetReadTarget(fanOut);
+
+    // Attach before any downstream branch exists -> _PipelinePacketHeadroom starts at 0,
+    // and RunWorker suspends in ep->Read(p, stop) with a 0-headroom packet.
+    EXPECT_FALSE(co_await graph->AttachWorker(epNode));
+    EXPECT_EQ(epNode->GetPipelinePacketHeadroom(), 0U);
+
+    // Dynamically add a downstream branch requiring 4 bytes and re-resolve while Read() is pending.
+    auto sink = std::make_shared<RecordingSink>("sink", ErrorCode{}, 4);
+    fanOut->AddTarget(sink, false);
+    EXPECT_FALSE(graph->ResolveConstraints());
+    EXPECT_EQ(epNode->GetPipelinePacketHeadroom(), 4U);
+
+    // Deliver a 0-offset packet to the already-pending Read(); EndpointNode must ensure headroom >= 4.
+    co_await ep->PushIncoming(MakePacket(0xAB, 10, 0));
+    co_await sink->WaitReceivedCount(1);
+
+    EXPECT_EQ(sink->GetReceived().size(), 1U);
+    if (!sink->GetReceived().empty()) {
+      EXPECT_EQ(sink->GetReceived()[0].size(), 10U);
+      EXPECT_EQ(sink->GetReceived()[0][0], 0xABU);
+    }
+    EXPECT_EQ(sink->GetFrontSpaces().size(), 1U);
+    if (!sink->GetFrontSpaces().empty()) {
+      EXPECT_GE(sink->GetFrontSpaces()[0], 4U);
+    }
+
+    EXPECT_FALSE(co_await graph->Stop());
+    EXPECT_FALSE(co_await ep->Stop());
     passed = true;
     co_return;
   });

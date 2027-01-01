@@ -110,6 +110,7 @@ auto EndpointNode::RunWorker(Cancel& stop) -> Omni::Fiber::Coroutine<void> {
       continue;
     }
 
+    p.EnsureFrontSpace(_PipelinePacketHeadroom);
     _TrafficStats.OnBackword(p._Length);
 
     auto target = _ReadTarget;

@@ -675,3 +675,78 @@ TEST(WinDivertTest, RecordsFilteredPacketsByBitmask) {
 
   std::filesystem::remove(tempPath);
 }
+
+TEST(WinDivertTest, ReadPreservesAndNegotiatesHeadroom) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io.get_executor());
+  Omni::Fiber::Manager manager(executor);
+
+  MockRouteCallback callback;
+  callback.RouteResultVal = WinDivertRouteCallback::Result::Normal;
+  auto winDivert = std::make_shared<WinDivert>(io.get_executor(), "test_divert", callback);
+
+  auto& controller = test::GetFakeWinDivertController();
+  controller.Reset();
+
+  HANDLE targetHandle = INVALID_HANDLE_VALUE;
+  controller.SetOpenCallback([&](HANDLE handle, const char* /*filter*/, WINDIVERT_LAYER /*layer*/) {
+    targetHandle = handle;
+  });
+
+  bool passed = false;
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    auto err = co_await winDivert->Start();
+    EXPECT_FALSE(err);
+    if (err) {
+      co_return;
+    }
+
+    WINDIVERT_ADDRESS addr{};
+    addr.Network.IfIdx = 12;
+
+    // 1. Caller-provided headroom on Packet is preserved across WinDivert::Read.
+    const std::string msg1 = "CallerHeadroom";
+    controller.PushRecvPacket(targetHandle, std::vector<uint8_t>(msg1.begin(), msg1.end()), addr);
+    Packet pkt1(Packet::kCapacity, 4);
+    Cancel cancel;
+    EXPECT_FALSE(co_await winDivert->Read(pkt1, cancel));
+    EXPECT_GE(pkt1.FrontSpace(), 4U);
+    EXPECT_EQ(std::string(pkt1.Data().begin(), pkt1.Data().end()), msg1);
+
+    // 2. Cold-start in-flight read: SetReadHeadroom is called while Read() is already suspended.
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentOmniFiber();
+    Packet pkt2(Packet::kCapacity, 0);
+    auto reader = current.Spawn("reader", [&]() -> Omni::Fiber::Coroutine<void> {
+      EXPECT_FALSE(co_await winDivert->Read(pkt2, cancel));
+      co_return;
+    });
+
+    co_await Omni::Fiber::OmniYield();
+
+    winDivert->SetReadHeadroom(6);
+    winDivert->SetReadHeadroom(2); // Monotonic max: stays 6.
+    EXPECT_EQ(winDivert->GetReadHeadroom(), 6U);
+
+    const std::string msg2 = "InFlightHeadroom";
+    controller.PushRecvPacket(targetHandle, std::vector<uint8_t>(msg2.begin(), msg2.end()), addr);
+    co_await current.Join(reader);
+
+    EXPECT_GE(pkt2.FrontSpace(), 6U);
+    EXPECT_EQ(std::string(pkt2.Data().begin(), pkt2.Data().end()), msg2);
+
+    // 3. Steady-state read allocates with _ReadHeadroom directly.
+    const std::string msg3 = "SteadyHeadroom";
+    controller.PushRecvPacket(targetHandle, std::vector<uint8_t>(msg3.begin(), msg3.end()), addr);
+    Packet pkt3(Packet::kCapacity, 0);
+    EXPECT_FALSE(co_await winDivert->Read(pkt3, cancel));
+    EXPECT_GE(pkt3.FrontSpace(), 6U);
+    EXPECT_EQ(std::string(pkt3.Data().begin(), pkt3.Data().end()), msg3);
+
+    EXPECT_FALSE(co_await winDivert->Stop());
+    passed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(passed);
+}
