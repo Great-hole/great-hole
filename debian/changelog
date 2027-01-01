@@ -1,3 +1,11 @@
+great-hole (0.1.16) sid; urgency=medium
+
+  * Redesign pipeline architecture on unified DAG PipelineGraph and Lua API
+  * Add RS256 FEC nodes module and Lua bindings
+  * Split UdpDynMux INITIATE into explicit INITIATE_REQ/INITIATE_ACK
+
+ -- Zealot <zealot0630@gmail.com>  Fri, 01 Jan 2027 22:27:06 +0800
+
 great-hole (0.1.15) sid; urgency=medium
 
   * New version
